@@ -65,7 +65,8 @@ import { appendArchive, archiveRoot, inboundTopicName, isTopicServiceMessage, le
 import { createSecretary, directResultText, loadSecretaryState, previewResultText, secretaryRoot, type SecretaryApi } from './secretary'
 import { catchUp, createKeeper, createOutStore, isOwnDeliveredMedia, type Download } from './chat-store'
 import { clipUtf16, safeName } from './text-clip'
-import { CO_OWNERS_FILE, SUFFIX_DONE_NOT_HERE, SUFFIX_DONE_OFF, SUFFIX_DONE_ON, SUFFIX_NOT_HERE, SUFFIX_OFF, SUFFIX_ON, buttonsCanCount, createButtonsLog, doneKeyboard, handleYesNoPress, readCoOwners, wantsDoneButton, wantsYesNo, yesNoButtonsOn, yesNoKeyboard } from './yes-no'
+import { CO_OWNERS_FILE, SUFFIX_DONE_NOT_HERE, SUFFIX_DONE_OFF, SUFFIX_DONE_ON, SUFFIX_NOT_HERE, SUFFIX_OFF, SUFFIX_ON, buttonsCanCount, createButtonsLog, doneKeyboard, handleYesNoPress, readCoOwners, settingOn, wantsDoneButton, wantsYesNo, yesNoButtonsOn, yesNoKeyboard } from './yes-no'
+import { QUEUE_KEYBOARD_SWITCH, queueKeyboardFor } from './queue-keyboard'
 import { uiLangOf } from './ui-lang'
 import {
   buildChecklist,
@@ -1124,7 +1125,7 @@ mcp.setRequestHandler(ListToolsRequestSchema, async () => ({
     },
     {
       name: 'edit_message',
-      description: 'Edit a message the bot previously sent. Useful for interim progress updates. Edits don\'t trigger push notifications — send a new reply when a long task completes so the user\'s device pings.',
+      description: 'Edit a message the bot previously sent. Useful for interim progress updates. Edits don\'t trigger push notifications — send a new reply when a long task completes so the user\'s device pings. When the setting `queue-keyboard` is on, a plain reply into the owner\'s DM carries the queue buttons, and Telegram refuses to edit such a message — send a new reply instead.',
       inputSchema: {
         type: 'object',
         properties: {
@@ -1315,6 +1316,14 @@ mcp.setRequestHandler(CallToolRequestSchema, async req => {
           const mode = access.chunkMode ?? 'length'
           const replyMode = access.replyToMode ?? 'first'
           const chunks = chunk(text, limit, mode)
+          // D-1161 (queue-keyboard.ts): a plain message into the owner's DM carries the queue buttons on its
+          // LAST chunk — only when no inline markup (yes_no / done_button) goes there and `queue-keyboard` is on.
+          const queueKb = queueKeyboardFor(
+            chat_id,
+            lockOwnerId(ACCESS_LOCK, readLockedAccess, OWNER_TG_ID),
+            yesNoOn || doneOn,
+            () => settingOn(QUEUE_KEYBOARD_SWITCH, homedir(), undefined, 'no queue keyboard, message sent without it'),
+          )
 
           try {
             for (let i = 0; i < chunks.length; i++) {
@@ -1327,6 +1336,7 @@ mcp.setRequestHandler(CallToolRequestSchema, async req => {
                 ...(shouldReplyTo ? { reply_parameters: { message_id: reply_to } } : {}),
                 ...(yesNoOn && i === chunks.length - 1 ? { reply_markup: { inline_keyboard: yesNoKeyboard(uiLangOf(homedir())) } } : {}),
                 ...(doneOn && i === chunks.length - 1 ? { reply_markup: { inline_keyboard: doneKeyboard(doneLabel as string) } } : {}),
+                ...(queueKb && i === chunks.length - 1 ? { reply_markup: queueKb } : {}),
               }
               const sent =
                 format === 'auto'

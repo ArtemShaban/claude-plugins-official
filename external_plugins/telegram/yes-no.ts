@@ -48,21 +48,26 @@ export function coreDirOf(home: string): string {
   return join(home, 'Workspace', 'ClaudeProjects', 'sam-core')
 }
 
-/** The setting's effective value through core's one resolution (default ⊕ valid override):
- * `python3 <core>/tools/sam_data.py config-get yes-no-buttons` under HOME=home. ON only when it
- * prints exactly `true`. Any failure (no core / python, timeout, exit≠0, other output) → OFF:
- * the message goes plain and the answer comes by 👍/👎 or text — with one stderr line. */
-export function yesNoButtonsOn(home: string, coreDir: string = coreDirOf(home)): boolean {
-  const r = spawnSync('python3', [join(coreDir, 'tools', 'sam_data.py'), 'config-get', YES_NO_SWITCH], {
+/** THE one settings reader of the plugin: a setting's effective value through core's one resolution
+ * (default ⊕ valid override): `python3 <core>/tools/sam_data.py config-get <key>` under HOME=home. ON
+ * only when it prints exactly `true`. Any failure (no core / python, unknown key, timeout, exit≠0,
+ * other output) → OFF, with one stderr line `<key> unresolved (<why>) — <offNote>`. */
+export function settingOn(key: string, home: string, coreDir: string = coreDirOf(home), offNote: string = 'off'): boolean {
+  const r = spawnSync('python3', [join(coreDir, 'tools', 'sam_data.py'), 'config-get', key], {
     env: { ...process.env, HOME: home },
     encoding: 'utf8',
     timeout: 5000,
   })
   const out = (r.stdout ?? '').trim()
   if (r.status === 0 && (out === 'true' || out === 'false')) return out === 'true'
-  const why = r.error ? String(r.error) : `exit ${r.status}: ${(r.stderr ?? '').trim().slice(0, 200)}`
-  process.stderr.write(`telegram channel: yes-no-buttons unresolved (${why}) — buttons off, plain text\n`)
+  const why = (r.error ? String(r.error) : `exit ${r.status}: ${(r.stderr ?? '').trim()}`).replace(/\s+/g, ' ').slice(0, 200)
+  process.stderr.write(`telegram channel: ${key} unresolved (${why}) — ${offNote}\n`)
   return false
+}
+
+/** `yes-no-buttons` (settingOn): off → the message goes plain and the answer comes by 👍/👎 or text. */
+export function yesNoButtonsOn(home: string, coreDir: string = coreDirOf(home)): boolean {
+  return settingOn(YES_NO_SWITCH, home, coreDir, 'buttons off, plain text')
 }
 
 /** Validates the reply args. Returns true when buttons were asked for. Throws on a forbidden combination. */

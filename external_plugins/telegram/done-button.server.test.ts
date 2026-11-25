@@ -8,6 +8,7 @@
  * `sam_data.py` fixture under that HOME's core path that implements only `config-get` (prints exactly true / false,
  * the contract `yesNoButtonsOn` reads) — self-contained: no neighbouring core checkout, never the live sam-data,
  * nothing skipped (buttons-da-gotovo r2 f4).
+ * D-1161 adds the queue keyboard cases at the end (same harness; `queue-keyboard` absent unless a test sets it).
  */
 import { describe, test, expect, beforeAll, afterAll } from 'bun:test'
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'fs'
@@ -43,10 +44,22 @@ let stderr = ''
 const responses = new Map<number, any>()
 let nextId = 10
 
+// D-1161: `queue-keyboard` is absent from the fixture defaults unless a test sets it (absent → config-get exits 1 →
+// off + one stderr line), so every older case here runs exactly as before.
+let ynSwitch = true
+let queueSwitch: boolean | 'absent' = 'absent'
+function writeDefaults() {
+  const defaults: Record<string, unknown> = { 'yes-no-buttons': { value: ynSwitch, what: 'w', why: 'w' } }
+  if (queueSwitch !== 'absent') defaults['queue-keyboard'] = { value: queueSwitch, what: 'w', why: 'w' }
+  writeFileSync(defaultsFile, JSON.stringify({ defaults, known_exceptions: [] }))
+}
 function setSwitch(on: boolean) {
-  writeFileSync(defaultsFile, JSON.stringify({
-    defaults: { 'yes-no-buttons': { value: on, what: 'w', why: 'w' } }, known_exceptions: [],
-  }))
+  ynSwitch = on
+  writeDefaults()
+}
+function setQueue(v: boolean | 'absent') {
+  queueSwitch = v
+  writeDefaults()
 }
 
 function sends(): any[] {
@@ -123,7 +136,7 @@ const fake = async (url: any, init?: any) => {
     appendFileSync(LOG, JSON.stringify({ method, text: payload.text ?? null, chat_id: payload.chat_id ?? null, reply_markup: payload.reply_markup ?? null }) + '\\n')
   }
   else if (method.startsWith('send')) {
-    appendFileSync(LOG, JSON.stringify({ method, text: payload.text, reply_markup: payload.reply_markup ?? null }) + '\\n')
+    appendFileSync(LOG, JSON.stringify({ method, text: payload.text, reply_markup: payload.reply_markup ?? null, parse_mode: payload.parse_mode ?? null, reply_parameters: payload.reply_parameters ?? null }) + '\\n')
     result = { message_id: next++, date: 1, chat: { id: Number(payload.chat_id), type: 'private' }, text: payload.text }
   }
   return new Response(JSON.stringify({ ok: true, result }), { headers: { 'content-type': 'application/json' } })
@@ -324,4 +337,104 @@ describe('buttons in groups — press through the real callback path (AC-1 yn:d,
       })
     }
   }
+})
+
+// ── D-1161: the queue keyboard on every plain reply into the owner's DM — the real server path ──────────────
+// Spec sam-data dev/analysis/2026-11-25-d1161-queue-keyboard-spec.md AC-1, AC-3, AC-4, AC-5, AC-6, AC-7.
+describe('queue keyboard (D-1161) — plain reply into the owner DM', () => {
+  const QKB = { keyboard: [[{ text: 'С нового' }, { text: 'Дальше' }]], resize_keyboard: true }
+  const restore = () => { setQueue('absent'); setSwitch(true) }
+
+  for (const format of ['auto', 'markdownv2', 'text'] as const) {
+    for (const withReplyTo of [false, true]) {
+      for (const [len, text] of [['1 chunk', 'короткий ответ'], ['3+ chunks', LONG]] as const) {
+        test(`AC-1 switch on, format ${format}, ${len}${withReplyTo ? ', reply_to' : ''} → the queue markup on the LAST chunk only`, async () => {
+          setQueue(true)
+          const r = await reply({ text, format, ...(withReplyTo ? { reply_to: '42' } : {}) })
+          expect(r.isError, r.text + stderr.slice(-1000)).toBe(false)
+          expect(r.text).toMatch(/^sent (\(id: [0-9]+\)|[0-9]+ parts \(ids: [0-9, ]+\))$/) // no suffix: the result text is unchanged (owner_log_outgoing_hook parses it)
+          if (len === '1 chunk') expect(r.sent.length).toBe(1)
+          else expect(r.sent.length).toBeGreaterThanOrEqual(3)
+          for (const s of r.sent.slice(0, -1)) expect(s.reply_markup).toBeNull()
+          expect(r.sent[r.sent.length - 1].reply_markup).toEqual(QKB)
+          if (withReplyTo) expect(r.sent[0].reply_parameters).toEqual({ message_id: 42 })
+          if (format === 'markdownv2') expect(r.sent[0].parse_mode).toBe('MarkdownV2')
+          restore()
+        })
+      }
+    }
+  }
+
+  test('AC-3 yes_no on → only the inline Да/Нет markup', async () => {
+    setQueue(true)
+    const r = await reply({ text: 'вопрос?', yes_no: true })
+    expect(r.isError).toBe(false)
+    expect(r.sent.length).toBe(1)
+    expect(r.sent[0].reply_markup).toEqual({ inline_keyboard: [[{ text: 'Yes', callback_data: 'yn:y' }, { text: 'No', callback_data: 'yn:n' }]] }) // no user.language → en
+    restore()
+  })
+
+  test('AC-3 done_button on → only the inline «Готово» markup, on the last of 3 chunks; none on the others', async () => {
+    setQueue(true)
+    const r = await reply({ text: LONG, done_button: 'Готово' })
+    expect(r.isError).toBe(false)
+    for (const s of r.sent.slice(0, -1)) expect(s.reply_markup).toBeNull()
+    expect(r.sent[r.sent.length - 1].reply_markup).toEqual({ inline_keyboard: [[{ text: 'Готово', callback_data: 'yn:d' }]] })
+    restore()
+  })
+
+  test('AC-3 checklist → only its inline markup', async () => {
+    setQueue(true)
+    const r = await reply({ text: 'Купить', checklist: ['хлеб', 'молоко'] })
+    expect(r.isError).toBe(false)
+    expect(r.sent.length).toBe(1)
+    expect(Object.keys(r.sent[0].reply_markup)).toEqual(['inline_keyboard'])
+    restore()
+  })
+
+  test('rule (b): yes_no asked but the buttons switch is off → the message goes plain and gets the queue keyboard', async () => {
+    setSwitch(false)
+    setQueue(true)
+    const r = await reply({ text: 'вопрос?', yes_no: true })
+    expect(r.isError).toBe(false)
+    expect(r.sent[0].reply_markup).toEqual(QKB)
+    restore()
+  })
+
+  for (const [name, chat] of [
+    ['an allowlisted group', G_OPEN],
+    ["another person's DM", OTHER],
+  ] as const) {
+    test(`AC-4 ${name} → no queue markup (switch on)`, async () => {
+      setQueue(true)
+      const r = await reply({ chat_id: String(chat), text: 'привет' })
+      expect(r.isError, r.text).toBe(false)
+      expect(r.sent.length).toBe(1)
+      expect(r.sent[0].reply_markup).toBeNull()
+      restore()
+    })
+  }
+
+  test('AC-5 switch false → no queue markup', async () => {
+    setQueue(false)
+    const r = await reply({ text: LONG })
+    expect(r.isError).toBe(false)
+    for (const s of r.sent) expect(s.reply_markup).toBeNull()
+    restore()
+  })
+
+  test('AC-6 switch read fails (unknown key: config-get exits 1) → sent anyway, no keyboard, one stderr line', async () => {
+    setQueue('absent')
+    const errBefore = stderr.length
+    const r = await reply({ text: 'всё равно уходит' })
+    expect(r.isError).toBe(false)
+    expect(r.text.startsWith('sent ')).toBe(true)
+    expect(r.sent.length).toBe(1)
+    expect(r.sent[0].reply_markup).toBeNull()
+    await new Promise(res => setTimeout(res, 100))
+    const lines = stderr.slice(errBefore).split('\n').filter(l => l.includes('queue-keyboard unresolved'))
+    expect(lines.length).toBe(1)
+    expect(lines[0]).toContain('no queue keyboard, message sent without it')
+    restore()
+  })
 })
