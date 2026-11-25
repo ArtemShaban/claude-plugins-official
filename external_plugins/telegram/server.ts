@@ -1125,7 +1125,7 @@ mcp.setRequestHandler(ListToolsRequestSchema, async () => ({
     },
     {
       name: 'edit_message',
-      description: 'Edit a message the bot previously sent. Useful for interim progress updates. Edits don\'t trigger push notifications — send a new reply when a long task completes so the user\'s device pings. When the setting `queue-keyboard` is on, the last message of a plain reply into the owner\'s DM (the only chunk of a short reply, the final chunk of a split one) carries the queue buttons, and Telegram refuses to edit that message — send a new reply instead. Earlier chunks carry no buttons and stay editable.',
+      description: 'Edit a message the bot previously sent. Useful for interim progress updates. Edits don\'t trigger push notifications — send a new reply when a long task completes so the user\'s device pings. In the owner\'s DM the queue buttons ride on the final text chunk of a plain reply when the switch read succeeded at send time; Telegram refuses to edit a message that carries them. Earlier chunks, and a final chunk sent without them, stay editable. If an edit is refused for this, send a new reply.',
       inputSchema: {
         type: 'object',
         properties: {
@@ -1186,11 +1186,11 @@ mcp.setRequestHandler(CallToolRequestSchema, async req => {
         // «Да / Нет» buttons (D-890, yes-no.ts): refused with checklist/files/voice/secretary.
         const yesNo = wantsYesNo({ yes_no: args.yes_no, checklist: args.checklist, files, voice: args.voice, as_owner_to: args.as_owner_to })
         const yesNoHere = yesNo && buttonsCountIn(chat_id)
-        const yesNoOn = yesNoHere && yesNoButtonsOn(homedir())
+        const yesNoOn = yesNoHere && yesNoButtonsOn(homedir(), undefined, { warn: safeStderr })
         // «Готово» button (yes-no.ts, buttons spec 2026-11-08 §2.4): one button, same switch; refused with yes_no too.
         const doneLabel = wantsDoneButton({ done_button: args.done_button, yes_no: args.yes_no, checklist: args.checklist, files, voice: args.voice, as_owner_to: args.as_owner_to })
         const doneHere = doneLabel != null && buttonsCountIn(chat_id)
-        const doneOn = doneHere && yesNoButtonsOn(homedir())
+        const doneOn = doneHere && yesNoButtonsOn(homedir(), undefined, { warn: safeStderr })
 
         // Secretary path (spec §2 C, D-876). Always returns or throws, so the
         // plain-reply code below is never affected. Sending in his name happens
@@ -1324,7 +1324,7 @@ mcp.setRequestHandler(CallToolRequestSchema, async req => {
             chat_id,
             lockOwnerId(ACCESS_LOCK, readLockedAccess, OWNER_TG_ID),
             yesNoOn || doneOn,
-            () => settingOn(QUEUE_KEYBOARD_SWITCH, homedir(), undefined, 'no queue keyboard, message sent without it'),
+            () => settingOn(QUEUE_KEYBOARD_SWITCH, homedir(), undefined, 'no queue keyboard, message sent without it', { strict: true, warn: safeStderr }),
           )
 
           try {

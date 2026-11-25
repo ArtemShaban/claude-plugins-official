@@ -25,8 +25,7 @@
 // Pure + injected effects (no grammy import), so it is unit-testable.
 
 import { spawnSync } from 'child_process'
-import { closeSync, mkdtempSync, openSync, readFileSync, readSync, rmdirSync, unlinkSync } from 'fs'
-import { tmpdir } from 'os'
+import { closeSync, openSync, readSync } from 'fs'
 import { join } from 'path'
 import { LOCK_DIR } from './access-lock'
 import { type GroupGatePolicy, groupReactionAllowed } from './group-access'
@@ -51,20 +50,22 @@ export function coreDirOf(home: string): string {
 
 export type SettingDeps = {
   spawn?: typeof spawnSync // test seam: the reader process
-  warn?: (line: string) => void // test seam: the diagnostic sink (default: stderr)
-  timeoutMs?: number // the hard deadline of the read (default 5 s)
+  warn?: (line: string) => void // the diagnostic sink (server.ts passes safeStderr; default: stderr)
+  timeoutMs?: number // the deadline of the read (default 5 s)
+  strict?: boolean // ask `config-get --strict <key>` (core's setting_on_strict) instead of the plain read
 }
 
-/** THE one settings reader of the plugin: a setting's effective value through core's one resolution
- * (default ⊕ valid override): `python3 <core>/tools/sam_data.py config-get <key>` under HOME=home. ON
- * only when it prints exactly `true`. Everything else → OFF with ONE stderr line
- * `<key> unresolved (<why>) — <offNote>`: no core / python, unknown key, exit≠0, other output, the deadline
- * (a kill the reader cannot ignore: SIGKILL), a thrown error, and a DEGRADED read — `false` printed only
- * because core ignored an override (stderr says `overrides ignored` or names this key), which a plain
- * `false` must not be mistaken for (D-1161 r1 f3). Never throws: the setting is optional on the owner's
- * channel, so a failing read or a failing diagnostic sink must not stop the message (dev-rules §6;
- * r1 f4). The reader's output goes to temp FILES, not pipes: a child that keeps a pipe open cannot hold
- * the caller past its deadline (r1 f5). */
+// Captured reader stdout cap: `true\n` / `false\n` fit with room; more → ENOBUFS → «output too large».
+const SETTING_MAX_BUFFER = 256
+
+/** THE one settings reader of the plugin: `python3 <core>/tools/sam_data.py config-get [--strict] <key>` under
+ * HOME=home (D-1161 architect dev/analysis/2026-11-25-d1161-architect.md §2 B). Stdin null, stderr discarded (never
+ * captured, never shown), stdout over a plain pipe with a small cap; deadline 5 s, then SIGKILL (no PID of ours is
+ * signaled — spawnSync owns its child). ON only when stdout is exactly `true` (one trailing newline allowed); `false`
+ * → OFF, no line. Anything else → OFF + ONE line `<key> unresolved (<class>) — <offNote>`, where <class> is one fixed
+ * word set (timeout · exit <n> · signal <name> · output too large · unexpected output · spawn error · read threw)
+ * and never carries reader text. A run that hit the deadline is a failure even when stdout already says `true`.
+ * Never throws (the owner's channel is fail-open, dev-rules §6). */
 export function settingOn(
   key: string,
   home: string,
@@ -73,50 +74,39 @@ export function settingOn(
   deps: SettingDeps = {},
 ): boolean {
   const warn = deps.warn ?? ((line: string) => { process.stderr.write(line) })
-  const off = (why: string): false => {
-    const line = `telegram channel: ${key} unresolved (${why.replace(/\s+/g, ' ').trim().slice(0, 200)}) — ${offNote}\n`
-    try { warn(line) } catch { /* a broken sink must never block the message — nowhere else to report */ }
+  const off = (cls: string): false => {
+    try { warn(`telegram channel: ${key} unresolved (${cls}) — ${offNote}\n`) } catch { /* a broken sink must never block the message */ }
     return false
   }
-  let dir: string | null = null
-  const fds: number[] = []
+  let cls: string
   try {
-    dir = mkdtempSync(join(tmpdir(), 'tg-setting-'))
-    const outFile = join(dir, 'out')
-    const errFile = join(dir, 'err')
-    const outFd = openSync(outFile, 'w')
-    fds.push(outFd)
-    const errFd = openSync(errFile, 'w')
-    fds.push(errFd)
-    const r = (deps.spawn ?? spawnSync)('python3', [join(coreDir, 'tools', 'sam_data.py'), 'config-get', key], {
+    const argv = [join(coreDir, 'tools', 'sam_data.py'), 'config-get', ...(deps.strict ? ['--strict'] : []), key]
+    const r = (deps.spawn ?? spawnSync)('python3', argv, {
       env: { ...process.env, HOME: home },
-      stdio: ['ignore', outFd, errFd],
+      stdio: ['ignore', 'pipe', 'ignore'],
       timeout: deps.timeoutMs ?? 5000,
       killSignal: 'SIGKILL',
+      maxBuffer: SETTING_MAX_BUFFER,
     })
-    while (fds.length) closeSync(fds.pop() as number)
-    const out = readFileSync(outFile, 'utf8').trim()
-    const err = readFileSync(errFile, 'utf8').trim()
-    if (r.error) return off(String(r.error))
-    if (r.status === 0 && (out === 'true' || out === 'false')) {
-      if (out === 'false' && new RegExp(`overrides ignored|override '${key}' ignored`).test(err)) return off(`degraded read: ${err}`)
-      return out === 'true'
-    }
-    return off(`exit ${r.status}${r.signal ? ` signal ${r.signal}` : ''}: ${err}`)
-  } catch (e) {
-    return off(String(e))
-  } finally {
-    for (const fd of fds) { try { closeSync(fd) } catch { /* already closed */ } }
-    if (dir != null) {
-      for (const f of ['out', 'err']) { try { unlinkSync(join(dir, f)) } catch { /* never created */ } }
-      try { rmdirSync(dir) } catch { /* leftover temp dir — harmless */ }
-    }
+    const code = (r.error as NodeJS.ErrnoException | undefined)?.code
+    const out = r.stdout == null ? '' : String(r.stdout)
+    if (code === 'ETIMEDOUT') cls = 'timeout'
+    else if (code === 'ENOBUFS') cls = 'output too large'
+    else if (r.error) cls = 'spawn error'
+    else if (r.signal) cls = `signal ${/^SIG[A-Z0-9]{1,12}$/.test(String(r.signal)) ? r.signal : '?'}`
+    else if (r.status !== 0) cls = `exit ${Number.isInteger(r.status) ? r.status : '?'}`
+    else if (out === 'true' || out === 'true\n') return true
+    else if (out === 'false' || out === 'false\n') return false
+    else cls = 'unexpected output'
+  } catch {
+    cls = 'read threw'
   }
+  return off(cls)
 }
 
-/** `yes-no-buttons` (settingOn): off → the message goes plain and the answer comes by 👍/👎 or text. */
-export function yesNoButtonsOn(home: string, coreDir: string = coreDirOf(home)): boolean {
-  return settingOn(YES_NO_SWITCH, home, coreDir, 'buttons off, plain text')
+/** `yes-no-buttons` (settingOn, the plain read): off → the message goes plain and the answer comes by 👍/👎 or text. */
+export function yesNoButtonsOn(home: string, coreDir: string = coreDirOf(home), deps: SettingDeps = {}): boolean {
+  return settingOn(YES_NO_SWITCH, home, coreDir, 'buttons off, plain text', deps)
 }
 
 /** Validates the reply args. Returns true when buttons were asked for. Throws on a forbidden combination. */

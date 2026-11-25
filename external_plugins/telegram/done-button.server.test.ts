@@ -22,37 +22,56 @@ const G_OPEN = -1001000000001 // allowFrom empty → the owner's press counts
 const G_OMIT = -1001000000002 // allowFrom names someone else only → it does not
 const G_QUIET = -1001000000003 // wakeOnMention:false → it does not
 const G_NONE = -1001000000009 // not in the access list
-// `python3 sam_data.py config-get <key>` → the key's value from config-defaults.json beside it, as true / false.
-// D-1161 fix r1: a file qk-mode beside it makes the queue-keyboard read misbehave on purpose (f3, f5, f7):
-// exit3 (a nonzero exit), junk (other output), degraded (a plain false only because core ignored an override),
-// hang (ignores SIGTERM and leaves a child holding its output). Absent → the normal answer.
+// `python3 sam_data.py config-get [--strict] <key>` → the key's value from config-defaults.json beside it, as
+// true / false; every call appends its argv (joined by '|') to argv.log beside it (AC-6 a). `--strict` on a key
+// absent from the defaults → exit 1, empty stdout, one stderr reason line (core's setting_on_strict contract, AC-10).
+// D-1161 r2: a file qk-mode beside it makes the STRICT queue-keyboard read misbehave on purpose (AC-6 d, f):
+// exit3 · junk · big (over maxBuffer) · sleep (past 5 s) · stubborn (ignores SIGTERM, past 5 s) · orphan (a descendant
+// keeps stdout open, no value) · leak (token / private-text / control-character markers on stdout and stderr, exit 1).
+// Absent → the normal answer.
 const SAM_DATA_FIXTURE = `import json, os, signal, subprocess, sys, time
-if len(sys.argv) != 3 or sys.argv[1] != "config-get":
-    sys.exit(2)
 here = os.path.dirname(os.path.abspath(__file__))
+with open(os.path.join(here, "argv.log"), "a") as f:
+    f.write("|".join(sys.argv[1:]) + "\\n")
+args = sys.argv[1:]
+strict = len(args) == 3 and args[:2] == ["config-get", "--strict"]
+if not strict and not (len(args) == 2 and args[0] == "config-get"):
+    sys.exit(2)
+key = args[-1]
 mode = ""
 try:
     mode = open(os.path.join(here, "qk-mode")).read().strip()
 except OSError:
     pass
-if sys.argv[2] == "queue-keyboard" and mode:
+if strict and key == "queue-keyboard" and mode:
     if mode == "exit3":
-        print("boom", file=sys.stderr)
         sys.exit(3)
     if mode == "junk":
         print("maybe")
         sys.exit(0)
-    if mode == "degraded":
-        print("sam_data.py: settings: override 'queue-keyboard' ignored - wrong type str (must be true/false); the default applies", file=sys.stderr)
-        print("false")
+    if mode == "big":
+        sys.stdout.write("x" * 100000)
         sys.exit(0)
-    if mode == "hang":
-        signal.signal(signal.SIGTERM, signal.SIG_IGN)
-        subprocess.Popen(["sleep", "12"])
+    if mode == "sleep":
         time.sleep(12)
         sys.exit(0)
+    if mode == "stubborn":
+        signal.signal(signal.SIGTERM, signal.SIG_IGN)
+        time.sleep(12)
+        sys.exit(0)
+    if mode == "orphan":
+        subprocess.Popen(["sleep", "12"])
+        sys.exit(0)
+    if mode == "leak":
+        m = "TOKEN=" + os.environ.get("TELEGRAM_BOT_TOKEN", "") + " PRIVMARK_7731 \\x1b[31m\\x07"
+        print(m)
+        print(m, file=sys.stderr)
+        sys.exit(1)
 d = json.load(open(os.path.join(here, "config-defaults.json")))
-v = d["defaults"][sys.argv[2]]["value"]
+if key not in d["defaults"]:
+    print("sam_data.py: settings: unknown settings key " + repr(key), file=sys.stderr)
+    sys.exit(1)
+v = d["defaults"][key]["value"]
 print("true" if v is True else "false")
 `
 
@@ -67,6 +86,7 @@ const notifications: any[] = []
 let nextUpdate = 1
 let child: ReturnType<typeof Bun.spawn> | null = null
 let stdoutBuf = ''
+let stdoutAll = '' // every byte the server wrote to stdout (AC-6 f)
 let stderr = ''
 const responses = new Map<number, any>()
 let nextId = 10
@@ -188,7 +208,9 @@ require('node-fetch').default = fake
   ;(async () => {
     const dec = new TextDecoder()
     for await (const c of child!.stdout as ReadableStream<Uint8Array>) {
-      stdoutBuf += dec.decode(c, { stream: true })
+      const piece = dec.decode(c, { stream: true })
+      stdoutAll += piece
+      stdoutBuf += piece
       let i: number
       while ((i = stdoutBuf.indexOf('\n')) >= 0) {
         const line = stdoutBuf.slice(0, i)
@@ -377,16 +399,22 @@ describe('buttons in groups — press through the real callback path (AC-1 yn:d,
 // Spec sam-data dev/analysis/2026-11-25-d1161-queue-keyboard-spec.md AC-1, AC-3, AC-4, AC-5, AC-6, AC-7.
 // Fix round 1 (Codex verdict f3 f4 f5 f7 f8): the exact AC-1 matrix, degraded reads, a thrown read, a hard deadline,
 // the done-button fallback and the in-flight behaviour.
+// r2 (architect dev/analysis/2026-11-25-d1161-architect.md): the strict read, its argv, the fixed class line, the
+// leak markers and the TMPDIR independence (AC-3, AC-6).
 describe('queue keyboard (D-1161) — plain reply into the owner DM', () => {
   const QKB = { keyboard: [[{ text: 'С нового' }, { text: 'Дальше' }]], resize_keyboard: true }
   const THREE = 'a'.repeat(50) // chunk limit 20, mode length → exactly 20 + 20 + 10
   const qkMode = () => join(dir, 'Workspace', 'ClaudeProjects', 'sam-core', 'tools', 'qk-mode')
   const setMode = (m: string | null) => (m == null ? rmSync(qkMode(), { force: true }) : writeFileSync(qkMode(), m))
   const restore = () => { setMode(null); rmSync(flipFile, { force: true }); setQueue('absent'); setSwitch(true) }
-  // The stderr lines the server wrote since `from` (after a short settle: stderr arrives on its own stream).
-  async function newLines(from: number): Promise<string[]> {
-    await new Promise(res => setTimeout(res, 150))
-    return stderr.slice(from).split('\n').filter(l => l.trim() !== '')
+  const argvLog = () => join(dir, 'Workspace', 'ClaudeProjects', 'sam-core', 'tools', 'argv.log')
+  // The exact stderr bytes the server wrote since `from` (r2, v2 f7): wait until at least `expected` has arrived
+  // (stderr is its own stream), then a settle so a second line or a blank line would land inside the delta too.
+  async function stderrDelta(from: number, expected: string): Promise<string> {
+    const until = Date.now() + 3000
+    while (stderr.length - from < expected.length && Date.now() < until) await new Promise(res => setTimeout(res, 25))
+    await new Promise(res => setTimeout(res, 400))
+    return stderr.slice(from)
   }
 
   for (const format of ['auto', 'markdownv2'] as const) {
@@ -478,57 +506,97 @@ describe('queue keyboard (D-1161) — plain reply into the owner DM', () => {
     })
   }
 
-  test('AC-5 switch false → no queue markup, no stderr line (a valid false is not a failure)', async () => {
+  test('AC-5 / AC-6e switch false → no queue markup, a byte-empty stderr delta (a valid false is not a failure)', async () => {
     setQueue(false)
     const from = stderr.length
     const r = await reply({ text: THREE })
     expect(r.isError).toBe(false)
     expect(r.sent.length).toBe(3)
     for (const s of r.sent) expect(s.reply_markup).toBeNull()
-    expect(await newLines(from)).toEqual([])
+    expect(await stderrDelta(from, '')).toBe('')
     restore()
   })
 
-  // AC-6 / r1 f3 f4 f5: every way the switch read can fail → ONE delivery, no keyboard, exactly ONE stderr line.
-  async function degradedRead(prepare: () => void, expectLine: string, maxMs = 3000) {
+  // AC-6 a: the argv of each read is pinned (the fixture logs every call).
+  test('AC-6a a plain reply reads exactly `config-get --strict queue-keyboard`; a yes_no reply reads `config-get yes-no-buttons`', async () => {
+    setQueue(true)
+    writeFileSync(argvLog(), '')
+    const r = await reply({ text: 'обычный' })
+    expect(r.sent[0].reply_markup).toEqual(QKB)
+    expect(readFileSync(argvLog(), 'utf8')).toBe('config-get|--strict|queue-keyboard\n')
+    writeFileSync(argvLog(), '')
+    const q = await reply({ text: 'вопрос?', yes_no: true })
+    expect(q.sent[0].reply_markup.inline_keyboard).toBeDefined()
+    expect(readFileSync(argvLog(), 'utf8')).toBe('config-get|yes-no-buttons\n')
+    restore()
+  })
+
+  // AC-6 b/d/g: every way the switch read can fail → exactly ONE Bot API request, no keyboard, the normal result, and a
+  // stderr delta byte-equal to the one fixed line (an extra blank line, a second line or a second request fails).
+  const LINE = (cls: string) => `telegram channel: queue-keyboard unresolved (${cls}) — no queue keyboard, message sent without it\n`
+  async function failureCase(prepare: () => void, cls: string, maxMs = 3000) {
     try {
-      await degradedReadBody(prepare, expectLine, maxMs)
+      prepare()
+      const from = stderr.length
+      const fromOut = stdoutAll.length
+      const t0 = Date.now()
+      const r = await reply({ text: 'всё равно уходит' })
+      const dt = Date.now() - t0
+      expect(r.isError, r.text).toBe(false)
+      expect(r.text).toMatch(/^sent \(id: [0-9]+\)$/)
+      expect(r.sent.length).toBe(1)
+      expect(r.sent[0].reply_markup).toBeNull()
+      const delta = await stderrDelta(from, LINE(cls))
+      expect(delta).toBe(LINE(cls))
+      expect(dt).toBeLessThan(maxMs)
+      return { delta, out: stdoutAll.slice(fromOut) }
     } finally {
       restore()
     }
   }
-  async function degradedReadBody(prepare: () => void, expectLine: string, maxMs: number) {
-    prepare()
-    const from = stderr.length
-    const t0 = Date.now()
-    const r = await reply({ text: 'всё равно уходит' })
-    const dt = Date.now() - t0
-    expect(r.isError, r.text).toBe(false)
-    expect(r.text).toMatch(/^sent \(id: [0-9]+\)$/)
-    expect(r.sent.length).toBe(1)
-    expect(r.sent[0].reply_markup).toBeNull()
-    const lines = await newLines(from)
-    expect(lines.length, lines.join('\n')).toBe(1)
-    expect(lines[0]).toContain('queue-keyboard unresolved')
-    expect(lines[0]).toContain('no queue keyboard, message sent without it')
-    expect(lines[0]).toContain(expectLine)
-    expect(dt).toBeLessThan(maxMs)
-  }
-  test('AC-6 unknown key (config-get exits 1) → sent, no keyboard, one stderr line', () => degradedRead(() => setQueue('absent'), 'exit 1'))
-  test('AC-6 a separate nonzero exit → sent, no keyboard, one stderr line', () => degradedRead(() => { setQueue(true); setMode('exit3') }, 'exit 3: boom'))
-  test('AC-6 junk output → sent, no keyboard, one stderr line', () => degradedRead(() => { setQueue(true); setMode('junk') }, 'exit 0'))
-  test('f3 an ignored override (a plain false only because core ignored it) → sent, no keyboard, one stderr line', () =>
-    degradedRead(() => { setQueue(false); setMode('degraded') }, 'degraded read'))
-  test('f4 a synchronous exception in the read (TMPDIR gone) → sent once, no keyboard, normal result, one stderr line', async () => {
-    rmSync(tmpX, { recursive: true, force: true })
-    try {
-      await degradedRead(() => setQueue(true), 'tg-setting-')
-    } finally {
-      mkdirSync(tmpX, { recursive: true })
+  test('AC-6d exit 1 (strict refusal: the key is unknown to core) → sent, no keyboard, the one line', () => failureCase(() => setQueue('absent'), 'exit 1'))
+  test('AC-6d exit 3 → sent, no keyboard, the one line', () => failureCase(() => { setQueue(true); setMode('exit3') }, 'exit 3'))
+  test('AC-6d junk → sent, no keyboard, the one line', () => failureCase(() => { setQueue(true); setMode('junk') }, 'unexpected output'))
+  test('AC-6d output over maxBuffer → sent, no keyboard, the one line', () => failureCase(() => { setQueue(true); setMode('big') }, 'output too large'))
+  test('AC-6d/g sleeps past 5 s → sent within 7 s, the one timeout line', () =>
+    failureCase(() => { setQueue(true); setMode('sleep') }, 'timeout', 7000), 20000)
+  test('AC-6d/g ignores SIGTERM → sent within 7 s, the one timeout line', () =>
+    failureCase(() => { setQueue(true); setMode('stubborn') }, 'timeout', 7000), 20000)
+  test('AC-6d/g a descendant keeps stdout open → sent within 7 s, the one timeout line', () =>
+    failureCase(() => { setQueue(true); setMode('orphan') }, 'timeout', 7000), 20000)
+  test('AC-6f token / private-text / control-character markers from the reader reach neither stderr nor stdout', async () => {
+    const { delta, out } = await failureCase(() => { setQueue(true); setMode('leak') }, 'exit 1')
+    for (const m of ['TOKEN=1:test', 'PRIVMARK_7731', '\x1b', '\x07']) {
+      expect(delta).not.toContain(m)
+      expect(out).not.toContain(m)
     }
   })
-  test('f5 a reader that ignores SIGTERM and leaves a child holding its output → sent within the 5 s budget, one stderr line', () =>
-    degradedRead(() => { setQueue(true); setMode('hang') }, 'ETIMEDOUT', 8000), 20000)
+
+  // AC-3 (r2 f14): with the configured TMPDIR unusable and both settings valid, nothing depends on temp files any more.
+  test('AC-3 TMPDIR unusable → yes_no and done_button keep their inline keyboards and suffixes; a plain reply gets the queue markup', async () => {
+    setQueue(true)
+    rmSync(tmpX, { recursive: true, force: true })
+    try {
+      const from = stderr.length
+      const q = await reply({ text: 'вопрос?', yes_no: true })
+      expect(q.isError, q.text).toBe(false)
+      expect(q.text.endsWith(' +yes/no buttons')).toBe(true)
+      expect(q.sent.length).toBe(1)
+      expect(q.sent[0].reply_markup).toEqual({ inline_keyboard: [[{ text: 'Yes', callback_data: 'yn:y' }, { text: 'No', callback_data: 'yn:n' }]] })
+      const d = await reply({ text: 'сделай', done_button: 'Готово' })
+      expect(d.isError, d.text).toBe(false)
+      expect(d.text.endsWith(' +done button')).toBe(true)
+      expect(d.sent.length).toBe(1)
+      expect(d.sent[0].reply_markup).toEqual({ inline_keyboard: [[{ text: 'Готово', callback_data: 'yn:d' }]] })
+      const p = await reply({ text: 'обычный' })
+      expect(p.sent.length).toBe(1)
+      expect(p.sent[0].reply_markup).toEqual(QKB)
+      expect(await stderrDelta(from, '')).toBe('')
+    } finally {
+      mkdirSync(tmpX, { recursive: true })
+      restore()
+    }
+  })
 
   // f8: the decision is made once, before the first chunk (documented). A reply in flight keeps it; the next one does not.
   test('f8 the switch turned off while a 3-chunk reply is in flight → that reply keeps its markup on the last chunk; the next reply has none', async () => {

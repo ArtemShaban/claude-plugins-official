@@ -373,7 +373,7 @@ describe('server.ts call sites', () => {
   test('AC-1: the keyboard goes on the last chunk only, and only when the switch is on', () => {
     expect(SRC).toContain('...(yesNoOn && i === chunks.length - 1 ? { reply_markup: { inline_keyboard: yesNoKeyboard(uiLangOf(homedir())) } } : {}),')
     expect(SRC).toContain('const yesNoHere = yesNo && buttonsCountIn(chat_id)')
-    expect(SRC).toContain('const yesNoOn = yesNoHere && yesNoButtonsOn(homedir())')
+    expect(SRC).toContain('const yesNoOn = yesNoHere && yesNoButtonsOn(homedir(), undefined, { warn: safeStderr })')
   })
   test('AC-3: the arg check runs before the secretary and checklist branches', () => {
     const i = SRC.indexOf('const yesNo = wantsYesNo(')
@@ -566,7 +566,7 @@ describe('done_button: server.ts call sites (AC-06)', () => {
   })
   test('same switch as «Да / Нет»; the keyboard goes on the last chunk only', () => {
     expect(SRC).toContain('const doneHere = doneLabel != null && buttonsCountIn(chat_id)')
-    expect(SRC).toContain('const doneOn = doneHere && yesNoButtonsOn(homedir())')
+    expect(SRC).toContain('const doneOn = doneHere && yesNoButtonsOn(homedir(), undefined, { warn: safeStderr })')
     expect(SRC).toContain('...(doneOn && i === chunks.length - 1 ? { reply_markup: { inline_keyboard: doneKeyboard(doneLabel as string) } } : {}),')
   })
   test('the result names the switch state; result still starts with "sent"', () => {
