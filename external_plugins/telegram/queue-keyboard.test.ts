@@ -41,8 +41,8 @@ describe('queueKeyboardFor — the attach rule', () => {
 
 describe('QUEUE_KEYBOARD — pinned (second copy: core tools/tg-send.sh --keyboard queue)', () => {
   test('exactly [С нового][Дальше] in one row, resize_keyboard: true, nothing else', () => {
+    // toEqual is exact on the keys: a changed label, order or row, resize_keyboard, or any added property fails it.
     expect(QUEUE_KEYBOARD).toEqual({ keyboard: [[{ text: 'С нового' }, { text: 'Дальше' }]], resize_keyboard: true })
-    expect(JSON.stringify(QUEUE_KEYBOARD)).toBe('{"keyboard":[[{"text":"С нового"},{"text":"Дальше"}]],"resize_keyboard":true}')
   })
   test('the switch key', () => {
     expect(QUEUE_KEYBOARD_SWITCH).toBe('queue-keyboard')
@@ -109,5 +109,71 @@ describe('settingOn — one reader, any key; failure = off + one stderr line (AC
     expect(Date.now() - t0).toBeLessThan(7500)
     expect(errs.length).toBe(1)
     expect(errs[0]).toContain('queue-keyboard unresolved (')
+  }, 15000)
+})
+
+// D-1161 fix round 1 — f3 (degraded read ≠ plain false), f4 (the read and the sink never throw), f5 (hard deadline).
+describe('settingOn — degraded reads, thrown errors, hard deadline (r1 f3 f4 f5)', () => {
+  const lines: string[] = []
+  const sink = (l: string) => { lines.push(l) }
+  const PRINT_FALSE_WITH_STDERR = (stderrText: string) =>
+    `import sys\nprint(${JSON.stringify(stderrText)}, file=sys.stderr)\nprint("false")\n`
+
+  test('f3 invalid overrides object (core prints false + «overrides ignored») → off + ONE degraded line', () => {
+    lines.length = 0
+    fixture(PRINT_FALSE_WITH_STDERR("sam_data.py: settings: overrides must be an object — overrides ignored, defaults apply"))
+    expect(settingOn('queue-keyboard', home, undefined, 'no queue keyboard', { warn: sink })).toBe(false)
+    expect(lines.length).toBe(1)
+    expect(lines[0]).toContain('queue-keyboard unresolved (degraded read')
+  })
+  test("f3 wrong-typed queue override (core prints false + «override 'queue-keyboard' ignored») → off + ONE degraded line", () => {
+    lines.length = 0
+    fixture(PRINT_FALSE_WITH_STDERR("sam_data.py: settings: override 'queue-keyboard' ignored — wrong type str (must be true/false); the default applies"))
+    expect(settingOn('queue-keyboard', home, undefined, 'no queue keyboard', { warn: sink })).toBe(false)
+    expect(lines.length).toBe(1)
+    expect(lines[0]).toContain('degraded read')
+  })
+  test("f3 another key's override ignored + a valid false for this key → plain false, no line", () => {
+    lines.length = 0
+    fixture(PRINT_FALSE_WITH_STDERR("sam_data.py: settings: override 'topic-gate' ignored — wrong type str; the default applies"))
+    expect(settingOn('queue-keyboard', home, undefined, 'x', { warn: sink })).toBe(false)
+    expect(lines).toEqual([])
+  })
+  test('f3 a valid false with a quiet stderr → off, no line', () => {
+    lines.length = 0
+    fixture('print("false")\n')
+    expect(settingOn('queue-keyboard', home, undefined, 'x', { warn: sink })).toBe(false)
+    expect(lines).toEqual([])
+  })
+  test('f3 a separate nonzero exit → off + one line', () => {
+    lines.length = 0
+    fixture('import sys\nprint("boom", file=sys.stderr)\nsys.exit(3)\n')
+    expect(settingOn('queue-keyboard', home, undefined, 'x', { warn: sink })).toBe(false)
+    expect(lines.length).toBe(1)
+    expect(lines[0]).toContain('exit 3: boom')
+  })
+
+  test('f4 a synchronous read exception → off, one line, nothing thrown', () => {
+    lines.length = 0
+    const boom = (() => { throw new Error('spawn exploded') }) as any
+    expect(settingOn('queue-keyboard', home, undefined, 'x', { spawn: boom, warn: sink })).toBe(false)
+    expect(lines.length).toBe(1)
+    expect(lines[0]).toContain('spawn exploded')
+  })
+  test('f4 a throwing diagnostic sink → off, nothing thrown (read exception, and a plain failed read)', () => {
+    const badSink = () => { throw new Error('stderr is broken') }
+    const boom = (() => { throw new Error('spawn exploded') }) as any
+    expect(settingOn('queue-keyboard', home, undefined, 'x', { spawn: boom, warn: badSink })).toBe(false)
+    fixture('import sys\nsys.exit(1)\n')
+    expect(settingOn('queue-keyboard', home, undefined, 'x', { warn: badSink })).toBe(false)
+  })
+
+  test('f5 a reader that ignores SIGTERM and leaves a child holding its output → back within the deadline, off + one line', () => {
+    lines.length = 0
+    fixture('import signal, subprocess, time\nsignal.signal(signal.SIGTERM, signal.SIG_IGN)\nsubprocess.Popen(["sleep", "8"])\ntime.sleep(8)\nprint("true")\n')
+    const t0 = Date.now()
+    expect(settingOn('queue-keyboard', home, undefined, 'x', { warn: sink, timeoutMs: 500 })).toBe(false)
+    expect(Date.now() - t0).toBeLessThan(3000)
+    expect(lines.length).toBe(1)
   }, 15000)
 })

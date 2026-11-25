@@ -1125,7 +1125,7 @@ mcp.setRequestHandler(ListToolsRequestSchema, async () => ({
     },
     {
       name: 'edit_message',
-      description: 'Edit a message the bot previously sent. Useful for interim progress updates. Edits don\'t trigger push notifications — send a new reply when a long task completes so the user\'s device pings. When the setting `queue-keyboard` is on, a plain reply into the owner\'s DM carries the queue buttons, and Telegram refuses to edit such a message — send a new reply instead.',
+      description: 'Edit a message the bot previously sent. Useful for interim progress updates. Edits don\'t trigger push notifications — send a new reply when a long task completes so the user\'s device pings. When the setting `queue-keyboard` is on, the last message of a plain reply into the owner\'s DM (the only chunk of a short reply, the final chunk of a split one) carries the queue buttons, and Telegram refuses to edit that message — send a new reply instead. Earlier chunks carry no buttons and stay editable.',
       inputSchema: {
         type: 'object',
         properties: {
@@ -1318,6 +1318,8 @@ mcp.setRequestHandler(CallToolRequestSchema, async req => {
           const chunks = chunk(text, limit, mode)
           // D-1161 (queue-keyboard.ts): a plain message into the owner's DM carries the queue buttons on its
           // LAST chunk — only when no inline markup (yes_no / done_button) goes there and `queue-keyboard` is on.
+          // Decided ONCE, before the first chunk: a reply already in progress keeps it when the switch is turned
+          // off meanwhile (documented in core docs/owner-delivery-rule.md; r1 f8). settingOn never throws.
           const queueKb = queueKeyboardFor(
             chat_id,
             lockOwnerId(ACCESS_LOCK, readLockedAccess, OWNER_TG_ID),
