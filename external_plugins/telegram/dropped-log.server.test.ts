@@ -35,6 +35,13 @@ const UPDATES = [
   msg(22, OWNER, { pinned_message: { message_id: 19, date: NOW_S, chat: { id: OWNER, type: 'private' }, text: 'pinned secret' } }),
   msg(23, OWNER, { dice: { emoji: '🎲', value: 4 } }),
   msg(24, STRANGER, { new_chat_members: [{ id: STRANGER, is_bot: false, first_name: 'u' }] }, { id: GROUP, type: 'group', title: 'grp secret' }),
+  // N1: a forwarded text with the legacy forward_* fields before the content field → kind is still 'text'
+  msg(25, STRANGER, {
+    forward_origin: { type: 'user', sender_user: { id: STRANGER, is_bot: false, first_name: 'u' }, date: NOW_S },
+    forward_from: { id: STRANGER, is_bot: false, first_name: 'u' },
+    forward_date: NOW_S,
+    text: 'forwarded secret words',
+  }),
 ]
 
 let dir: string
@@ -117,6 +124,7 @@ describe('D-1178 dropped.log', () => {
       { msg_id: 22, chat_class: 'owner', kind: 'pinned_message', reason: 'no-handler' },
       { msg_id: 23, chat_class: 'owner', kind: 'dice', reason: 'no-handler' },
       { msg_id: 24, chat_class: 'unconfigured-group', kind: 'new_chat_members', reason: 'no-handler' },
+      { msg_id: 25, chat_class: 'other-private', kind: 'text', reason: 'gate-drop' },
     ])
   })
 

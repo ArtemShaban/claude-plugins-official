@@ -22,6 +22,12 @@ const ENVELOPE = new Set([
   'has_protected_content', 'is_from_offline', 'media_group_id', 'author_signature', 'entities',
   'caption', 'caption_entities', 'show_caption_above_media', 'has_media_spoiler', 'link_preview_options',
   'effect_id', 'reply_markup', 'paid_star_count', 'sender_tag',
+  'guest_query_id', 'direct_messages_topic', 'receiver_user', 'ephemeral_message_id',
+  'reply_to_checklist_task_id', 'reply_to_poll_option_id', 'is_paid_post', 'guest_bot_caller_user',
+  'guest_bot_caller_chat',
+  // legacy forward fields, in case Telegram still sends them next to forward_origin
+  'forward_from', 'forward_from_chat', 'forward_from_message_id', 'forward_signature',
+  'forward_sender_name', 'forward_date',
 ])
 
 /** The first content field name of a message; 'unknown' when there is none. Key names only. */
