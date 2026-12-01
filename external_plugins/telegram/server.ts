@@ -220,10 +220,12 @@ const TRANSCRIBE_CMD = transcribeCmd(process.env)
 
 // The user's identity for voice-trust decisions on the WORK route (OB-06/OB-07
 // — sam-data dev/analysis/2026-09-17-bridge-voice-spec-FINAL.md §6.5) and the
-// language of the user's own voice, both read once at start from the user's
-// sam-data config.json (D-454, D-449): user.telegram_chat_id and
-// user.language. No id => fail-safe: every voice becomes voice_trust='data',
-// never mistakenly 'owner'. No language => 'auto' (whisper detects it).
+// install's language, both read once at start from the user's sam-data
+// config.json (D-449): user.telegram_chat_id and user.language. No id =>
+// fail-safe: every voice becomes voice_trust='data', never mistakenly 'owner'.
+// The language is for TTS bubbles only (TTS_LANG below): every transcription
+// the plugin starts passes 'auto' (whisper detects it), whoever the author —
+// D-1191, owner tg 54696, supersedes the voice-language part of D-454.
 // In locked mode (D-528(b)) the voice-trust owner is the lock's ownerChatId instead — see
 // voiceOwnerId() below; this config id is then only compared against it (ownerGate).
 const { chatId: OWNER_TG_ID, lang: USER_VOICE_LANG } = userVoiceConfig(homedir())
@@ -418,10 +420,12 @@ const fetchTelegramFile: Download = async fileId => {
 const keeper = createKeeper({ download: fetchTelegramFile, log: safeStderr, maxBytes: MAX_DOWNLOAD_BYTES })
 // Every message we send (reply tool, previews, approvals, D-876 direct sends, reports, echoes)
 // → one out line in that chat's store; a sent file is kept too. ctx.api inherits this.
+// Every out call also leaves one value-free line in STATE_DIR/sent-YYYY-MM.log (D-1191 A1).
 bot.api.config.use(
   createOutStore({
     roots: { archive: ARCHIVE_ROOT, business: BUSINESS_ROOT },
     log: safeStderr,
+    sentLog: { dir: STATE_DIR, chatClass: (id, type) => chatClassFor(id, type) },
     onFile: (root, line) => void keeper.keep(root, line.chat_id, line.msg_id, line.file_id!),
     // The archive's own membership (D-520): allowed DM people and configured groups only.
     archiveAllows: chat => {
@@ -827,13 +831,23 @@ function gate(ctx: Context): GateResult {
 // (dropped-log.ts). Only where an archive exists (no archive = nothing to be missing from).
 function chatClassOf(ctx: Context): ChatClass {
   const chat = ctx.chat
-  if (chat?.type === 'private') {
-    const id = String(ctx.from?.id ?? chat.id)
+  if (chat?.type === 'private') return chatClassFor(String(ctx.from?.id ?? chat.id), 'private')
+  return chatClassFor(String(chat?.id ?? ''), chat?.type)
+}
+
+/**
+ * The closed chat class of one chat (D-1178; also the sent log, D-1191 A1). No type (a failed send:
+ * only the payload's chat_id is known) → by the id's shape: a positive number is a private chat, a
+ * negative one a group.
+ */
+function chatClassFor(id: string, type: string | undefined): ChatClass {
+  const t = type ?? (/^\d+$/.test(id) ? 'private' : /^-\d+$/.test(id) ? 'group' : undefined)
+  if (t === 'private') {
     if (id === voiceOwnerId()) return 'owner'
     return loadAccess().allowFrom.includes(id) ? 'allowed' : 'other-private'
   }
-  if (chat?.type === 'group' || chat?.type === 'supergroup') {
-    return loadAccess().groups[String(chat.id)] != null ? 'configured-group' : 'unconfigured-group'
+  if (t === 'group' || t === 'supergroup') {
+    return loadAccess().groups[id] != null ? 'configured-group' : 'unconfigured-group'
   }
   return 'other'
 }
@@ -2382,7 +2396,7 @@ async function handleInbound(
     }
     void transcribeVoiceIdea(TRANSCRIBE_CMD != null, {
       download: () => downloadFileToInbox(fileId, voiceDir, sizeHint, 'oga'),
-      transcribe: audioPath => runTranscribeCmd(TRANSCRIBE_CMD!, audioPath, USER_VOICE_LANG),
+      transcribe: audioPath => runTranscribeCmd(TRANSCRIBE_CMD!, audioPath, 'auto'),
       onSuccess: (transcript, audioPath) => recordTranscript(voiceDir, recId, transcript, audioPath),
       replyTranscript: async transcript => {
         await bot.api
@@ -2519,7 +2533,7 @@ async function handleInbound(
       const ownerId = voiceOwnerId()
       const ownerSent = ownerId != null && String(from.id) === ownerId
       const author = voiceAuthor({ from: ctx.from, forwardOrigin: ctx.message?.forward_origin }, ownerId)
-      const lang = author.voice_trust === 'owner' ? USER_VOICE_LANG : 'auto'
+      const lang = 'auto' // every author (D-1191, owner tg 54696); the config language is for TTS only
       const timeoutMs = whisperTimeoutMs(attachment.duration ?? 0)
       const fileId = attachment.file_id
       const sizeHint = attachment.size

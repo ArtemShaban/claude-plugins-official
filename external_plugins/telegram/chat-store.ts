@@ -9,7 +9,8 @@
 //    file: every reader of the exact `YYYY-MM.jsonl` names sees no change. The
 //    result is returned unchanged; a write failure is one stderr line (his
 //    channel: fail-open, dev-rules §6). Text passes redactInvites (the secretary
-//    store's own redactor).
+//    store's own redactor). Every out call, archived or not, also leaves one
+//    value-free line in the sent log (§1b, D-1191).
 // 2. Kept files. keep() saves a Telegram file to <root>/<chat>/files/<msg_id>.<ext>
 //    (idempotent, ≤ 20 MB, tmp + rename, 0600). Never throws.
 // 3. Start-up catch-up: kept files for stored lines of the last 90 days, and one
@@ -23,6 +24,8 @@ import { randomBytes } from 'crypto'
 import type { Transformer } from 'grammy'
 import { archiveChatDir, ensureChatDir, outFilePath, type ArchiveLine } from './tg-archive'
 import { labelOf, redactInvites, type BusinessMessage, type Draft } from './secretary'
+import { createStateLineWriter } from './state-line'
+import type { ChatClass } from './dropped-log'
 
 export const KEEP_MAX_BYTES = 20 * 1024 * 1024
 export const CATCH_UP_DAYS = 90
@@ -75,7 +78,7 @@ function isMessage(r: unknown): r is Msg {
 }
 
 /** The out lines of one successful call (several for sendMediaGroup, none for a non-message result). */
-export function outLinesFor(method: string, payload: unknown, result: unknown, now: Date): { business: boolean; line: OutLine }[] {
+export function outLinesFor(method: string, payload: unknown, result: unknown, now: Date): { business: boolean; line: OutLine; chatType?: string }[] {
   if (!isOutMethod(method)) return []
   const business = (payload as { business_connection_id?: unknown } | null)?.business_connection_id != null
   const edit = method.startsWith('edit')
@@ -95,7 +98,8 @@ export function outLinesFor(method: string, payload: unknown, result: unknown, n
       ...(edit ? { of_msg_id: m.message_id } : {}),
       ...(Number.isInteger(m.message_thread_id) ? { thread_id: m.message_thread_id } : {}),
     }
-    return { business, line }
+    const chatType = (m.chat as { type?: unknown }).type
+    return { business, line, ...(typeof chatType === 'string' ? { chatType } : {}) }
   })
 }
 
@@ -105,9 +109,49 @@ export function appendOut(root: string, line: OutLine): void {
   appendFileSync(outFilePath(root, line.chat_id, line.ts), JSON.stringify(line) + '\n', { mode: 0o600 })
 }
 
+// ── 1b. the sent log (D-1191 A1) ─────────────────────────────────────────
+// One value-free line per message an out call produced (or one msg_id:null line when the call threw or
+// returned ok:false), archived or not: <TELEGRAM_STATE_DIR>/sent-YYYY-MM.log (UTC month), JSONL, 0600,
+// append-only, next to D-1178's dropped.log. Purpose: the next tg-id-gap hole tells «the plugin sent it,
+// and why it is not in the archive» apart from «not the plugin». Never text, never a chat id; `pid` ties
+// a line to one plugin instance (holes fell at restart moments). Fail-open: a write error is one stderr
+// line per failure streak (state-line.ts), the send is never affected (dev-rules §6).
+
+export type SentChatClass = ChatClass | 'secretary'
+export type SentLine = { ts: string; pid: number; method: string; msg_id: number | null; chat_class: SentChatClass; outcome: string }
+
+export function sentLogPath(stateDir: string, now: Date): string {
+  return join(stateDir, `sent-${now.toISOString().slice(0, 7)}.log`)
+}
+
+export type SentLogDeps = {
+  dir: string
+  /** chat id + chat type (undefined when the call failed: only the payload's chat_id is known). */
+  chatClass: (chatId: string, chatType: string | undefined) => SentChatClass
+}
+
+function createSentLog(deps: SentLogDeps, log: (line: string) => void): (rec: Omit<SentLine, 'ts' | 'pid' | 'chat_class'> & { now: Date; chatId: string; chatType?: string; business: boolean }) => void {
+  let writer: { path: string; write: (text: string) => void } | undefined
+  return rec => {
+    try {
+      let chatClass: SentChatClass = 'other'
+      if (rec.business) chatClass = 'secretary'
+      else {
+        try { chatClass = deps.chatClass(rec.chatId, rec.chatType) } catch {}
+      }
+      const path = sentLogPath(deps.dir, rec.now)
+      if (writer?.path !== path) writer = { path, write: createStateLineWriter({ file: path, goesOn: 'the send is unaffected', log }) }
+      const line: SentLine = { ts: rec.now.toISOString(), pid: process.pid, method: rec.method, msg_id: rec.msg_id, chat_class: chatClass, outcome: rec.outcome }
+      writer.write(JSON.stringify(line) + '\n')
+    } catch {}
+  }
+}
+
 export type OutStoreDeps = {
   /** undefined → that store is off (no sam-data folder). */
   roots: { archive?: string; business?: string }
+  /** D-1191 A1: absent → no sent log. */
+  sentLog?: SentLogDeps
   log: (line: string) => void
   now?: () => Date
   /** An out line that carries a file (our photo / document / voice bubble). Must not throw. */
@@ -121,19 +165,52 @@ export type OutStoreDeps = {
 
 export function createOutStore(deps: OutStoreDeps): { transformer: Transformer } {
   const now = deps.now ?? (() => new Date())
+  const storeError = (err: unknown, what: string) => {
+    try { deps.log(storeErrorLine('tg-out-store', err, `${what}; the send itself is unaffected`, now())) } catch {}
+  }
+  const sent = deps.sentLog ? createSentLog(deps.sentLog, deps.log) : undefined
+  // A failed call: only the payload is known (its chat_id; a business send by business_connection_id).
+  const sentFailed = (method: string, payload: unknown, outcome: string) => {
+    if (!sent) return
+    const p = payload as { chat_id?: unknown; business_connection_id?: unknown } | null
+    sent({ now: now(), method, msg_id: null, outcome, chatId: String(p?.chat_id ?? ''), business: p?.business_connection_id != null })
+  }
   const transformer: Transformer = async (prev, method, payload, signal) => {
-    const res = await prev(method, payload, signal)
-    if (!isOutMethod(method) || !(res as { ok?: unknown })?.ok) return res
+    const out = isOutMethod(method)
+    let res: Awaited<ReturnType<typeof prev>>
     try {
-      for (const { business, line } of outLinesFor(method, payload, (res as { result?: unknown }).result, now())) {
-        const root = business ? deps.roots.business : deps.roots.archive
-        if (!root) continue
-        if (!business && deps.archiveAllows && !deps.archiveAllows(line.chat_id)) continue
-        appendOut(root, line)
-        if (line.file_id) deps.onFile?.(root, line)
-      }
+      res = await prev(method, payload, signal)
     } catch (err) {
-      try { deps.log(storeErrorLine('tg-out-store', err, `out line not written (${method}); the send itself is unaffected`, now())) } catch {}
+      if (out) sentFailed(method, payload, `call-failed:${errorClassOf(err)}`)
+      throw err
+    }
+    if (!out) return res
+    if (!(res as { ok?: unknown })?.ok) {
+      const code = (res as { error_code?: unknown })?.error_code
+      sentFailed(method, payload, `not-ok:${Number.isInteger(code) ? code : 'unknown'}`)
+      return res
+    }
+    let lines: ReturnType<typeof outLinesFor> = []
+    try {
+      lines = outLinesFor(method, payload, (res as { result?: unknown }).result, now())
+    } catch (err) {
+      storeError(err, `out line not written (${method})`)
+    }
+    for (const { business, line, chatType } of lines) {
+      let outcome = 'archived'
+      const root = business ? deps.roots.business : deps.roots.archive
+      try {
+        if (!root) outcome = 'not-archived:store-off'
+        else if (!business && deps.archiveAllows && !deps.archiveAllows(line.chat_id)) outcome = 'not-archived:not-allowed'
+        else appendOut(root, line)
+      } catch (err) {
+        outcome = `not-archived:write-error:${errorClassOf(err)}`
+        storeError(err, `out line not written (${method})`)
+      }
+      if (outcome === 'archived' && line.file_id) {
+        try { deps.onFile?.(root!, line) } catch (err) { storeError(err, `file of an out line not kept (${method})`) }
+      }
+      sent?.({ now: now(), method, msg_id: line.msg_id, outcome, chatId: line.chat_id, chatType, business })
     }
     return res
   }
