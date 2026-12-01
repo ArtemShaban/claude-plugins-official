@@ -1,0 +1,59 @@
+/**
+ * D-1178 — one value-free line per inbound message the plugin receives but does NOT write to the
+ * inbound archive (sam-data state/tg-archive). Purpose: the next store-completeness id gap can be
+ * explained from disk. Fields: {ts, msg_id, chat_class, kind, reason}. Never text, never a sender
+ * or chat id. `kind` is the NAME of the message's content field (e.g. pinned_message, dice, text).
+ *
+ * File: <TELEGRAM_STATE_DIR>/dropped.log (default ~/.claude/channels/telegram/dropped.log), JSONL,
+ * append-only, 0600. Fail-open (owner channel, dev-rules §6): a write error is one stderr line.
+ */
+import { appendFileSync } from 'fs'
+import { join } from 'path'
+
+export type ChatClass = 'owner' | 'allowed' | 'other-private' | 'configured-group' | 'unconfigured-group' | 'other'
+export type DropReason = 'gate-drop' | 'pairing' | 'no-handler' | 'topic-service' | 'archive-error' | 'owner-lock'
+
+// Message fields that describe the envelope, not the content. Everything else is a content or
+// service field (text, photo, dice, pinned_message, new_chat_members, …).
+const ENVELOPE = new Set([
+  'message_id', 'message_thread_id', 'from', 'sender_chat', 'sender_boost_count', 'sender_business_bot',
+  'date', 'business_connection_id', 'chat', 'forward_origin', 'is_topic_message', 'is_automatic_forward',
+  'reply_to_message', 'external_reply', 'quote', 'reply_to_story', 'via_bot', 'edit_date',
+  'has_protected_content', 'is_from_offline', 'media_group_id', 'author_signature', 'entities',
+  'caption', 'caption_entities', 'show_caption_above_media', 'has_media_spoiler', 'link_preview_options',
+  'effect_id', 'reply_markup', 'paid_star_count', 'sender_tag',
+])
+
+/** The first content field name of a message; 'unknown' when there is none. Key names only. */
+export function messageKind(msg: unknown): string {
+  if (msg == null || typeof msg !== 'object') return 'unknown'
+  for (const k of Object.keys(msg as Record<string, unknown>)) {
+    if (!ENVELOPE.has(k)) return k
+  }
+  return 'unknown'
+}
+
+export function droppedLogPath(stateDir: string): string {
+  return join(stateDir, 'dropped.log')
+}
+
+export function logDropped(
+  stateDir: string,
+  msg: { message_id?: number } | undefined,
+  chatClass: ChatClass,
+  reason: DropReason,
+  onError: (line: string) => void,
+): void {
+  const rec = {
+    ts: new Date().toISOString(),
+    msg_id: msg?.message_id ?? null,
+    chat_class: chatClass,
+    kind: messageKind(msg),
+    reason,
+  }
+  try {
+    appendFileSync(droppedLogPath(stateDir), JSON.stringify(rec) + '\n', { mode: 0o600 })
+  } catch (err) {
+    onError(`telegram channel: dropped.log append failed: ${err}`)
+  }
+}

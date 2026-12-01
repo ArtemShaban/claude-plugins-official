@@ -103,6 +103,7 @@ import { createTelegramDownloader, type DownloadJournal } from './tg-download'
 import { chooseAccess, detectLockMode, lockOwnerId, lockedAccessReader, ownerGate } from './access-lock'
 import { spawn } from 'child_process'
 import { createPollLiveness, createStartupLog, runStartupLoop } from './poll-liveness'
+import { logDropped, type ChatClass, type DropReason } from './dropped-log'
 
 const STATE_DIR = process.env.TELEGRAM_STATE_DIR ?? join(homedir(), '.claude', 'channels', 'telegram')
 const ACCESS_FILE = join(STATE_DIR, 'access.json')
@@ -822,6 +823,30 @@ function gate(ctx: Context): GateResult {
   return { action: 'drop' }
 }
 
+// D-1178: an inbound message that gets no archive line → one value-free line in dropped.log
+// (dropped-log.ts). Only where an archive exists (no archive = nothing to be missing from).
+function chatClassOf(ctx: Context): ChatClass {
+  const chat = ctx.chat
+  if (chat?.type === 'private') {
+    const id = String(ctx.from?.id ?? chat.id)
+    if (id === voiceOwnerId()) return 'owner'
+    return loadAccess().allowFrom.includes(id) ? 'allowed' : 'other-private'
+  }
+  if (chat?.type === 'group' || chat?.type === 'supergroup') {
+    return loadAccess().groups[String(chat.id)] != null ? 'configured-group' : 'unconfigured-group'
+  }
+  return 'other'
+}
+
+function noteDropped(ctx: Context, reason: DropReason): void {
+  if (!ARCHIVE_ROOT) return
+  try {
+    logDropped(STATE_DIR, ctx.message, chatClassOf(ctx), reason, line => safeStderr(line + '\n'))
+  } catch (err) {
+    safeStderr(`telegram channel: dropped.log failed: ${err}\n`)
+  }
+}
+
 // Gate for message_reaction updates: allow/drop only, never pairing.
 // A reaction is not a message — it must not mint pairing codes or send any
 // reply, so this is intentionally side-effect-free (allow/drop only, unlike
@@ -906,13 +931,14 @@ if (!ACCESS_READ_ONLY) setInterval(checkApprovals, 5000).unref()
 // line per new reason, not one per update.
 if (readLockedAccess) {
   let lastOwnerReason: string | null = null
-  bot.use(async (_ctx, next) => {
+  bot.use(async (ctx, next) => {
     const g = ownerGate(userVoiceConfig(homedir()).chatId, readLockedAccess())
     if (!g.pass) {
       if (g.reason !== lastOwnerReason) {
         safeStderr(`telegram channel: update dropped — ${g.reason} (D-528)\n`)
         lastOwnerReason = g.reason
       }
+      if (ctx.message) noteDropped(ctx, 'owner-lock')
       return
     }
     lastOwnerReason = null
@@ -1874,19 +1900,19 @@ bot.on('message:poll', async ctx => {
 const OTHER_CONTENT_KINDS = ['animation', 'dice', 'game', 'story', 'paid_media', 'giveaway', 'giveaway_winners', 'checklist'] as const
 bot.on('message', async ctx => {
   const chat = ctx.chat
-  if (chat.type !== 'group' && chat.type !== 'supergroup') return
+  if (chat.type !== 'group' && chat.type !== 'supergroup') return noteDropped(ctx, 'no-handler')
   // Topic-name spec §2.4 (a): forum_topic_created / forum_topic_edited teach the topic's name (chats of
   // access.groups only), then stop — a service message stays unarchived and wakes nothing, as before.
   if (isTopicServiceMessage(ctx.message)) {
     if (loadAccess().groups[String(chat.id)] != null) {
       learnTopicName(ARCHIVE_ROOT, String(chat.id), ctx.message, line => safeStderr(line + '\n'))
     }
-    return
+    return noteDropped(ctx, 'topic-service')
   }
-  if (!isTeamGroup(loadAccess().groups[String(chat.id)])) return
+  if (!isTeamGroup(loadAccess().groups[String(chat.id)])) return noteDropped(ctx, 'no-handler')
   const m = ctx.message as unknown as Record<string, unknown>
   const kind = OTHER_CONTENT_KINDS.find(k => m[k] != null)
-  if (!kind) return
+  if (!kind) return noteDropped(ctx, 'no-handler')
   await handleInbound(ctx, `(${kind})`, undefined, undefined, kind, true)
 })
 
@@ -2181,6 +2207,7 @@ async function handleInbound(
       })
     } catch (err) {
       safeStderr(`telegram channel: tg-archive append failed (${ARCHIVE_ROOT}): ${err}\n`)
+      noteDropped(ctx, 'archive-error')
     }
     // D-883: the file goes into the chat store on arrival (never blocks delivery), independent of the
     // append above (r1 f4: an append failure must not drop the bytes too). His own voice / photo are skipped
@@ -2195,6 +2222,8 @@ async function handleInbound(
       void keeper.keep(ARCHIVE_ROOT, String(ctx.chat!.id), keepMsgId, attachment.file_id, attachment.size)
     }
   }
+
+  if (!allowed) noteDropped(ctx, result.action === 'pair' ? 'pairing' : 'gate-drop')
 
   // r1 f3: a message kind with no handler of its own reaches here archive-only, never a wake.
   if (archiveOnly) return
