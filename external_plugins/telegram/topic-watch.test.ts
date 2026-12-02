@@ -210,6 +210,7 @@ describe('wakeLine', () => {
     expect(l).toContain('that names that member, within its bounds')
     expect(l).toContain("from that grant or the owner's record, never from the name shown next to a message")
     expect(l).toContain('with no id found nothing is done and the owner is asked')
+    expect(l).toContain("a bot counts only if the grant names that bot's id")
     expect(l).not.toContain("names that member's sender id")
   })
   test('no question mark (the secretary wakeLine wording rule)', () => {
