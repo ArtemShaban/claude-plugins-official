@@ -309,6 +309,19 @@ describe('topic watch — the real server (spec AC-1..AC-6)', () => {
     writeFileSync(watchesFile, good)
   }, 30000)
 
+  test('AC-6 risk (security S2): a non-team group in the store (hand edit / team flag removed later) → no wake, archived', async () => {
+    const good = readFileSync(watchesFile, 'utf8')
+    const w = JSON.parse(good)
+    w.watches[String(PLAIN)] = { [String(T)]: { since: 'hand edit' } }
+    writeFileSync(watchesFile, JSON.stringify(w))
+    const before = topicWakes().length
+    await feed([msg(212, PLAIN, member, { text: 'в обычной группе' })], [[PLAIN, 212]])
+    expect(topicWakes().length, stderr.slice(-2000)).toBe(before)
+    expect(topicWakes().map(msgIdOf)).not.toContain(212)
+    expect(archived(PLAIN, 212)).toBe(true)
+    writeFileSync(watchesFile, good)
+  }, 30000)
+
   test('AC-3: after topic_watch watch=false → no wake', async () => {
     const r = await topicWatch({ chat: String(TEAM), topic: T, watch: false })
     expect(r.isError, r.text).toBe(false)

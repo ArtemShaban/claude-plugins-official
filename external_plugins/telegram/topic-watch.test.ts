@@ -109,6 +109,58 @@ describe('topicWatch — unsubscribe', () => {
   })
 })
 
+describe('topicWatch — unsubscribe never reaches the prototype (security S1)', () => {
+  // Restored after each case so a red run cannot break the rest of the suite.
+  const origToString = Object.prototype.toString
+  const origHasOwn = Object.prototype.hasOwnProperty
+  const origKeys = Object.keys
+  afterEach(() => {
+    Object.prototype.toString = origToString
+    Object.prototype.hasOwnProperty = origHasOwn
+    Object.keys = origKeys
+  })
+  const intact = () => {
+    expect(typeof Object.prototype.toString).toBe('function')
+    expect(typeof Object.prototype.hasOwnProperty).toBe('function')
+    expect(typeof Object.keys).toBe('function')
+  }
+  for (const [chat, topic] of [['__proto__', 'toString'], ['__proto__', 'hasOwnProperty'], ['constructor', 'keys']] as const) {
+    test(`(${chat}, ${topic}) without a store file → not watched, nothing written`, () => {
+      const r = topicWatch({ chat, topic, watch: false }, deps())
+      intact()
+      expect(r).toBe(`topic_watch: ${chat} topic ${topic} not watched`)
+      expect(existsSync(topicWatchesPath(home))).toBe(false)
+    })
+    test(`(${chat}, ${topic}) with a store file → not watched, file byte-equal`, () => {
+      topicWatch({ chat: TEAM, topic: 18, watch: true }, deps())
+      const before = readFileSync(topicWatchesPath(home), 'utf8')
+      const r = topicWatch({ chat, topic, watch: false }, deps())
+      intact()
+      expect(r).toBe(`topic_watch: ${chat} topic ${topic} not watched`)
+      expect(readFileSync(topicWatchesPath(home), 'utf8')).toBe(before)
+    })
+  }
+
+  test('a malformed pair is never removed even when the file holds it as an own key', () => {
+    writeFileSync(topicWatchesPath(home), JSON.stringify({ watches: { abc: { x: { since: 's' } } } }))
+    const before = readFileSync(topicWatchesPath(home), 'utf8')
+    expect(topicWatch({ chat: 'abc', topic: 'x', watch: false }, deps())).toBe('topic_watch: abc topic x not watched')
+    expect(readFileSync(topicWatchesPath(home), 'utf8')).toBe(before)
+  })
+
+  test('a decimal-string topic still unsubscribes a stored pair', () => {
+    topicWatch({ chat: TEAM, topic: 18, watch: true }, deps())
+    topicWatch({ chat: TEAM, topic: '18', watch: false }, deps())
+    expect(isWatched(home, TEAM, 18, log)).toBe(false)
+  })
+
+  test('isWatched reads own keys only', () => {
+    topicWatch({ chat: TEAM, topic: 18, watch: true }, deps())
+    expect(isWatched(home, '__proto__', 18, log)).toBe(false)
+    expect(isWatched(home, 'constructor', 18, log)).toBe(false)
+  })
+})
+
 describe('isWatched', () => {
   test('no file → false, no log line (off by default, OB-05)', () => {
     expect(isWatched(home, TEAM, 18, log)).toBe(false)
