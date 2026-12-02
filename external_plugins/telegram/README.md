@@ -79,6 +79,7 @@ Quick reference: IDs are **numeric user IDs** (get yours from [@userinfobot](htt
 | `download_attachment` | Download a file of an inbound message (`attachment_file_id` from the inbound meta) to the local inbox; returns the path to Read. Telegram caps bot downloads at 20 MB. A voice the plugin is re-fetching itself (`voice_pending="1"`, see «Voice journal») is refused at once with a fixed error — its text comes as a late message. |
 | `edit_message` | Edit a message the bot previously sent. Useful for "working…" → result progress updates. Only works on the bot's own messages. |
 | `secretary_watch` | This fork only: subscribe to / unsubscribe from a chat on the owner's secretary list (see «Secretary» below). |
+| `topic_watch` | This fork only: subscribe to / unsubscribe from one forum topic of a team group (`chat`, `topic`, `watch`); while subscribed, every archived message there except this bot's own and the owner's own `@` (which already wakes) sends one ids-only `event="topic"` wake. List: sam-data `state/tg-topic-watches.json`; no file = off. |
 
 The plugin sends no typing indicator on receipt; in this fork "typing…" is driven from outside the plugin.
 

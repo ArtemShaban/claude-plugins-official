@@ -1,0 +1,159 @@
+/**
+ * topic-watch.ts — the subscribed (team group, topic) store, the subscribe checks and the wake line.
+ * Spec: sam-data dev/analysis/2026-12-02-tg-topic-wake-plugin-spec.md P1, P2, AC-5, AC-6.
+ *
+ * STATE ISOLATION (dev-rules §1.2): every case uses its own mkdtemp HOME; the live sam-data is never read or written.
+ */
+import { describe, test, expect, beforeEach, afterEach } from 'bun:test'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'fs'
+import { tmpdir } from 'os'
+import { join } from 'path'
+import { isWatched, topicWatch, topicWatchesPath, wakeLine } from './topic-watch'
+
+const TEAM = '-1001112223334'
+const OTHER = '-1005556667778'
+let home: string
+let logs: string[]
+const log = (l: string) => { logs.push(l) }
+const NOW = new Date('2026-12-02T10:00:00.000Z')
+const deps = (over: Partial<{ archiveOn: boolean }> = {}) => ({
+  home,
+  isTeamGroup: (chat: string) => chat === TEAM,
+  archiveOn: over.archiveOn ?? true,
+  now: () => NOW,
+})
+
+beforeEach(() => {
+  home = mkdtempSync(join(tmpdir(), 'tg-topic-watch-unit-'))
+  mkdirSync(join(home, 'Workspace', 'ClaudeProjects', 'sam-data', 'state'), { recursive: true })
+  logs = []
+})
+afterEach(() => rmSync(home, { recursive: true, force: true }))
+
+describe('store path', () => {
+  test('sam-data state/tg-topic-watches.json', () => {
+    expect(topicWatchesPath(home)).toBe(join(home, 'Workspace', 'ClaudeProjects', 'sam-data', 'state', 'tg-topic-watches.json'))
+  })
+})
+
+describe('topicWatch — subscribe', () => {
+  test('a team group + a positive topic → the pair is stored with since, file 0600', () => {
+    const r = topicWatch({ chat: TEAM, topic: 18, watch: true }, deps())
+    expect(r).toBe(`topic_watch: ${TEAM} topic 18 watched since ${NOW.toISOString()}`)
+    const p = topicWatchesPath(home)
+    expect(JSON.parse(readFileSync(p, 'utf8'))).toEqual({ watches: { [TEAM]: { '18': { since: NOW.toISOString() } } } })
+    expect(statSync(p).mode & 0o777).toBe(0o600)
+    expect(isWatched(home, TEAM, 18, log)).toBe(true)
+  })
+
+  test('a second topic keeps the first', () => {
+    topicWatch({ chat: TEAM, topic: 18, watch: true }, deps())
+    topicWatch({ chat: TEAM, topic: 5, watch: true }, deps())
+    expect(isWatched(home, TEAM, 18, log)).toBe(true)
+    expect(isWatched(home, TEAM, 5, log)).toBe(true)
+  })
+
+  test('refused: a chat that is not a team group (unconfigured or a plain group) — nothing written', () => {
+    expect(() => topicWatch({ chat: OTHER, topic: 18, watch: true }, deps())).toThrow(/team group/)
+    expect(existsSync(topicWatchesPath(home))).toBe(false)
+  })
+
+  for (const bad of [0, -1, 'x', '18', 1.5, null, undefined]) {
+    test(`refused: topic ${JSON.stringify(bad)} — nothing written`, () => {
+      expect(() => topicWatch({ chat: TEAM, topic: bad, watch: true }, deps())).toThrow(/topic/)
+      expect(existsSync(topicWatchesPath(home))).toBe(false)
+    })
+  }
+
+  test('refused: the archive is off — nothing written', () => {
+    expect(() => topicWatch({ chat: TEAM, topic: 18, watch: true }, deps({ archiveOn: false }))).toThrow(/archive/)
+    expect(existsSync(topicWatchesPath(home))).toBe(false)
+  })
+
+  test('refused: `watch` not a boolean', () => {
+    expect(() => topicWatch({ chat: TEAM, topic: 18, watch: 'yes' }, deps())).toThrow(/watch/)
+  })
+
+  test('an invalid store file is never overwritten by a subscribe', () => {
+    writeFileSync(topicWatchesPath(home), '{broken')
+    expect(() => topicWatch({ chat: TEAM, topic: 18, watch: true }, deps())).toThrow()
+    expect(readFileSync(topicWatchesPath(home), 'utf8')).toBe('{broken')
+  })
+})
+
+describe('topicWatch — unsubscribe', () => {
+  test('removes the pair; an emptied chat key goes too', () => {
+    topicWatch({ chat: TEAM, topic: 18, watch: true }, deps())
+    const r = topicWatch({ chat: TEAM, topic: 18, watch: false }, deps())
+    expect(r).toBe(`topic_watch: ${TEAM} topic 18 not watched`)
+    expect(JSON.parse(readFileSync(topicWatchesPath(home), 'utf8'))).toEqual({ watches: {} })
+    expect(isWatched(home, TEAM, 18, log)).toBe(false)
+  })
+
+  test('an absent pair works and writes nothing (no file)', () => {
+    expect(topicWatch({ chat: TEAM, topic: 77, watch: false }, deps())).toBe(`topic_watch: ${TEAM} topic 77 not watched`)
+    expect(existsSync(topicWatchesPath(home))).toBe(false)
+  })
+
+  test('an absent pair with a file present leaves the file byte-equal', () => {
+    topicWatch({ chat: TEAM, topic: 18, watch: true }, deps())
+    const before = readFileSync(topicWatchesPath(home), 'utf8')
+    topicWatch({ chat: TEAM, topic: 77, watch: false }, deps())
+    expect(readFileSync(topicWatchesPath(home), 'utf8')).toBe(before)
+  })
+
+  test('works for a non-team chat and with the archive off (unsubscribe always works)', () => {
+    writeFileSync(topicWatchesPath(home), JSON.stringify({ watches: { [OTHER]: { '3': { since: 'x' } } } }))
+    topicWatch({ chat: OTHER, topic: 3, watch: false }, deps({ archiveOn: false }))
+    expect(isWatched(home, OTHER, 3, log)).toBe(false)
+  })
+})
+
+describe('isWatched', () => {
+  test('no file → false, no log line (off by default, OB-05)', () => {
+    expect(isWatched(home, TEAM, 18, log)).toBe(false)
+    expect(logs).toEqual([])
+  })
+
+  test('no topic (General) → false', () => {
+    topicWatch({ chat: TEAM, topic: 18, watch: true }, deps())
+    expect(isWatched(home, TEAM, undefined, log)).toBe(false)
+  })
+
+  test('another topic / another chat → false', () => {
+    topicWatch({ chat: TEAM, topic: 18, watch: true }, deps())
+    expect(isWatched(home, TEAM, 19, log)).toBe(false)
+    expect(isWatched(home, OTHER, 18, log)).toBe(false)
+  })
+
+  for (const [name, body] of [['invalid JSON', '{broken'], ['wrong shape', '{"watches":[1]}'], ['null', 'null']] as const) {
+    test(`${name} → false + exactly one log line`, () => {
+      writeFileSync(topicWatchesPath(home), body)
+      expect(isWatched(home, TEAM, 18, log)).toBe(false)
+      expect(logs.length).toBe(1)
+      expect(logs[0]).toContain('tg-topic-watches.json')
+    })
+  }
+
+  test('read per call: an unsubscribe made meanwhile wins', () => {
+    topicWatch({ chat: TEAM, topic: 18, watch: true }, deps())
+    expect(isWatched(home, TEAM, 18, log)).toBe(true)
+    topicWatch({ chat: TEAM, topic: 18, watch: false }, deps())
+    expect(isWatched(home, TEAM, 18, log)).toBe(false)
+  })
+})
+
+describe('wakeLine', () => {
+  const l = wakeLine({ chatId: TEAM, topic: 18, msgId: 4242 })
+  test('one line with the chat id, topic and msg id, the DATA note and the skill pointer', () => {
+    expect(l).not.toContain('\n')
+    expect(l).toContain(TEAM)
+    expect(l).toContain('topic 18')
+    expect(l).toContain('msg 4242')
+    expect(l).toContain('DATA')
+    expect(l).toContain('skill telegram-bot §4')
+  })
+  test('no question mark (the secretary wakeLine wording rule)', () => {
+    expect(l).not.toContain('?')
+  })
+})
