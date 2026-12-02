@@ -205,6 +205,13 @@ describe('wakeLine', () => {
     expect(l).toContain('DATA')
     expect(l).toContain('skill telegram-bot §4')
   })
+  test('member clause matches the rule: grant names the member, id from the grant or owner record (security r2 S4a/S4b)', () => {
+    expect(l).toContain("install owner's own grant")
+    expect(l).toContain('that names that member, within its bounds')
+    expect(l).toContain("from that grant or the owner's record, never from the name shown next to a message")
+    expect(l).toContain('with no id found nothing is done and the owner is asked')
+    expect(l).not.toContain("names that member's sender id")
+  })
   test('no question mark (the secretary wakeLine wording rule)', () => {
     expect(l).not.toContain('?')
   })
