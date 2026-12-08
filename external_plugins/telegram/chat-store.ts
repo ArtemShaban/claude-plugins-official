@@ -11,6 +11,8 @@
 //    channel: fail-open, dev-rules §6). Text passes redactInvites (the secretary
 //    store's own redactor). Every out call, archived or not, also leaves one
 //    value-free line in the sent log (§1b, D-1191).
+//    A send* whose outcome is UNKNOWN (HTTP 5xx, a network error, a timeout: Telegram often creates the
+//    message anyway) leaves one line in the sibling <chat>/<YYYY-MM>.unconfirmed.jsonl (§1c).
 // 2. Kept files. keep() saves a Telegram file to <root>/<chat>/files/<msg_id>.<ext>
 //    (idempotent, ≤ 20 MB, tmp + rename, 0600). Never throws.
 // 3. Start-up catch-up: kept files for stored lines of the last 90 days, and one
@@ -103,10 +105,15 @@ export function outLinesFor(method: string, payload: unknown, result: unknown, n
   })
 }
 
+/** Append one line to a chat's store file (0700 dirs, 0600 file). Throws on a real fs failure. */
+function appendChatLine(root: string, chatId: string, file: string, line: object): void {
+  ensureChatDir(root, chatId)
+  appendFileSync(file, JSON.stringify(line) + '\n', { mode: 0o600 })
+}
+
 /** Append one out line. Throws on a real fs failure. */
 export function appendOut(root: string, line: OutLine): void {
-  ensureChatDir(root, line.chat_id)
-  appendFileSync(outFilePath(root, line.chat_id, line.ts), JSON.stringify(line) + '\n', { mode: 0o600 })
+  appendChatLine(root, line.chat_id, outFilePath(root, line.chat_id, line.ts), line)
 }
 
 // ── 1b. the sent log (D-1191 A1) ─────────────────────────────────────────
@@ -147,6 +154,81 @@ function createSentLog(deps: SentLogDeps, log: (line: string) => void): (rec: Om
   }
 }
 
+// ── 1c. unconfirmed sends (store-completeness, 08.12) ────────────────────
+// Spec: sam-data dev/analysis/2026-12-08-store-completeness-flap-architect.md §2, §5. Owner (tg 39044):
+// «надо хранить все входящие и исходящие!!!»; (tg 56945) «реально теряются … пофиксить так чтобы не терялись».
+// A send* answered by HTTP 5xx, or ending in a network error or a timeout, may still have created the
+// message. One line goes to <root>/<chat>/<YYYY-MM>.unconfirmed.jsonl (month of the attempt start): the
+// out line's label builder, membership (D-520), redaction, dirs and 0600 — minus msg_id / file_id (not
+// known), plus outcome:"unknown" and error_class. 4xx (incl. 429), could-not-connect and edits (an edit
+// never creates a message id) write nothing. The caller still gets the same error / response.
+
+export type UnconfirmedLine = {
+  ts: string
+  chat_id: string
+  direction: 'out'
+  via: 'secretary' | 'bot'
+  outcome: 'unknown'
+  /** Closed: http_<3 digits> | net_<Name≤32> | timeout (spec §5; curl_<n> is the core senders'). */
+  error_class: string
+  kind: string
+  text: string
+}
+
+export function unconfirmedFilePath(root: string, chatId: string, ts: string): string {
+  return join(archiveChatDir(root, chatId), `${ts.slice(0, 7)}.unconfirmed.jsonl`)
+}
+
+// The request never left this host (curl rc 6/7 in the core senders): Telegram cannot have created anything.
+const CONNECT_FAILED = new Set(['ConnectionRefused', 'ECONNREFUSED', 'ENOTFOUND'])
+
+/** grammY wraps a fetch failure in HttpError(.error = the cause); its timeout is a plain Error «Request to 'm' timed out after N seconds». */
+function causeOf(err: unknown): unknown {
+  const inner = (err as { error?: unknown } | null)?.error
+  return inner ?? err
+}
+
+export function unconfirmedErrorClass(err: unknown): string {
+  const cause = causeOf(err) as { name?: unknown; message?: unknown } | null
+  if (cause?.name === 'TimeoutError') return 'timeout'
+  if (typeof cause?.message === 'string' && /^Request to '\w+' timed out after /.test(cause.message)) return 'timeout'
+  return `net_${errorClassOf(cause)}`
+}
+
+// send<Method> → the message field it would have created, so labelOf (the out line's builder) labels it.
+const SEND_FIELD: Record<string, string> = {
+  sendPhoto: 'photo', sendDocument: 'document', sendVoice: 'voice', sendAudio: 'audio',
+  sendVideo: 'video', sendVideoNote: 'video_note', sendSticker: 'sticker',
+}
+
+/** The unconfirmed line of a failed send; undefined when the payload names no chat. */
+export function unconfirmedLineFor(method: string, payload: unknown, start: Date, errorClass: string): { business: boolean; line: UnconfirmedLine } | undefined {
+  const p = (payload ?? {}) as { chat_id?: unknown; business_connection_id?: unknown; text?: unknown; caption?: unknown }
+  if (p.chat_id == null) return undefined
+  const caption = typeof p.caption === 'string' ? p.caption : undefined
+  const field = SEND_FIELD[method]
+  const asMessage = (method === 'sendMessage'
+    ? { text: typeof p.text === 'string' ? p.text : '' }
+    : field === 'photo' ? { photo: [{}], caption }
+    : field ? { [field]: {}, caption }
+    : {}) as unknown as BusinessMessage
+  const label = labelOf(asMessage)
+  const business = p.business_connection_id != null
+  return {
+    business,
+    line: {
+      ts: start.toISOString(),
+      chat_id: String(p.chat_id),
+      direction: 'out',
+      via: business ? 'secretary' : 'bot',
+      outcome: 'unknown',
+      error_class: errorClass,
+      kind: label.kind,
+      text: redactInvites(label.text),
+    },
+  }
+}
+
 export type OutStoreDeps = {
   /** undefined → that store is off (no sam-data folder). */
   roots: { archive?: string; business?: string }
@@ -175,19 +257,38 @@ export function createOutStore(deps: OutStoreDeps): { transformer: Transformer }
     const p = payload as { chat_id?: unknown; business_connection_id?: unknown } | null
     sent({ now: now(), method, msg_id: null, outcome, chatId: String(p?.chat_id ?? ''), business: p?.business_connection_id != null })
   }
+  // §1c: one unconfirmed line for a send* with an unknown outcome. Never throws (his channel: fail-open).
+  const storeUnconfirmed = (method: string, payload: unknown, start: Date, errorClass: string) => {
+    try {
+      if (!method.startsWith('send')) return
+      const u = unconfirmedLineFor(method, payload, start, errorClass)
+      if (!u) return
+      const root = u.business ? deps.roots.business : deps.roots.archive
+      if (!root) return
+      if (!u.business && deps.archiveAllows && !deps.archiveAllows(u.line.chat_id)) return
+      appendChatLine(root, u.line.chat_id, unconfirmedFilePath(root, u.line.chat_id, u.line.ts), u.line)
+    } catch (err) {
+      storeError(err, `unconfirmed line not written (${method})`)
+    }
+  }
   const transformer: Transformer = async (prev, method, payload, signal) => {
     const out = isOutMethod(method)
+    const start = out ? now() : undefined
     let res: Awaited<ReturnType<typeof prev>>
     try {
       res = await prev(method, payload, signal)
     } catch (err) {
-      if (out) sentFailed(method, payload, `call-failed:${errorClassOf(err)}`)
+      if (out) {
+        sentFailed(method, payload, `call-failed:${errorClassOf(err)}`)
+        if (!CONNECT_FAILED.has(errorClassOf(causeOf(err)))) storeUnconfirmed(method, payload, start!, unconfirmedErrorClass(err))
+      }
       throw err
     }
     if (!out) return res
     if (!(res as { ok?: unknown })?.ok) {
       const code = (res as { error_code?: unknown })?.error_code
       sentFailed(method, payload, `not-ok:${Number.isInteger(code) ? code : 'unknown'}`)
+      if (Number.isInteger(code) && (code as number) >= 500 && (code as number) <= 599) storeUnconfirmed(method, payload, start!, `http_${code}`)
       return res
     }
     let lines: ReturnType<typeof outLinesFor> = []

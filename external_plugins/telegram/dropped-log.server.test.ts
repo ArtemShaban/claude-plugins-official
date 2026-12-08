@@ -1,6 +1,6 @@
 /**
  * D-1178 — dropped.log: every inbound message the plugin does not archive leaves one value-free line
- * {ts, msg_id, chat_class, kind, reason}; an archived message leaves none. The real server.ts against
+ * {ts, msg_id, chat_class, chat_type, kind, reason}; an archived message leaves none. The real server.ts against
  * a fake Bot API (preload; no network, no real token), same harness as chat-store.server.test.ts.
  *
  * STATE ISOLATION: HOME and TELEGRAM_STATE_DIR are a fresh mkdtemp dir; nothing under the real
@@ -128,8 +128,18 @@ describe('D-1178 dropped.log', () => {
     ])
   })
 
-  test('value-free: only the five keys; no text, sender, chat id or title; file 0600', () => {
-    for (const r of lines()) expect(Object.keys(r).sort()).toEqual(['chat_class', 'kind', 'msg_id', 'reason', 'ts'])
+  test('store-completeness AC 9: every line names its chat_type (private | group | supergroup | channel)', () => {
+    expect(lines().map(({ msg_id, chat_type }) => ({ msg_id, chat_type }))).toEqual([
+      { msg_id: 21, chat_type: 'private' },
+      { msg_id: 22, chat_type: 'private' },
+      { msg_id: 23, chat_type: 'private' },
+      { msg_id: 24, chat_type: 'group' },
+      { msg_id: 25, chat_type: 'private' },
+    ])
+  })
+
+  test('value-free: only the six keys; no text, sender, chat id or title; file 0600', () => {
+    for (const r of lines()) expect(Object.keys(r).sort()).toEqual(['chat_class', 'chat_type', 'kind', 'msg_id', 'reason', 'ts'])
     const raw = readFileSync(logPath(), 'utf8')
     for (const s of ['secret', 'hello', String(STRANGER), String(OWNER), String(GROUP), 'u3333']) expect(raw).not.toContain(s)
     expect(statSync(logPath()).mode & 0o777).toBe(0o600)

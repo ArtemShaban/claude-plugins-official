@@ -1,8 +1,10 @@
 /**
  * D-1178 — one value-free line per inbound message the plugin receives but does NOT write to the
  * inbound archive (sam-data state/tg-archive). Purpose: the next store-completeness id gap can be
- * explained from disk. Fields: {ts, msg_id, chat_class, kind, reason}. Never text, never a sender
- * or chat id. `kind` is the NAME of the message's content field (e.g. pinned_message, dice, text).
+ * explained from disk. Fields: {ts, msg_id, chat_class, chat_type, kind, reason}. Never text, never a
+ * sender or chat id. `chat_type` (store-completeness, 08.12): private | group | supergroup | channel, else
+ * null — bot-sequence ids and supergroup ids overlap, so the checker needs it to trust a line.
+ * `kind` is the NAME of the message's content field (e.g. pinned_message, dice, text).
  *
  * File: <TELEGRAM_STATE_DIR>/dropped.log (default ~/.claude/channels/telegram/dropped.log), JSONL,
  * append-only, 0600. Fail-open (owner channel, dev-rules §6): a write error is one stderr line.
@@ -39,6 +41,8 @@ export function messageKind(msg: unknown): string {
   return 'unknown'
 }
 
+const CHAT_TYPES = new Set(['private', 'group', 'supergroup', 'channel'])
+
 export function droppedLogPath(stateDir: string): string {
   return join(stateDir, 'dropped.log')
 }
@@ -49,11 +53,13 @@ export function logDropped(
   chatClass: ChatClass,
   reason: DropReason,
   onError: (line: string) => void,
+  chatType?: string,
 ): void {
   const rec = {
     ts: new Date().toISOString(),
     msg_id: msg?.message_id ?? null,
     chat_class: chatClass,
+    chat_type: chatType != null && CHAT_TYPES.has(chatType) ? chatType : null,
     kind: messageKind(msg),
     reason,
   }

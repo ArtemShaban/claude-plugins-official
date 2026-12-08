@@ -856,7 +856,7 @@ function chatClassFor(id: string, type: string | undefined): ChatClass {
 function noteDropped(ctx: Context, reason: DropReason): void {
   if (!ARCHIVE_ROOT) return
   try {
-    logDropped(STATE_DIR, ctx.message, chatClassOf(ctx), reason, line => safeStderr(line + '\n'))
+    logDropped(STATE_DIR, ctx.message, chatClassOf(ctx), reason, line => safeStderr(line + '\n'), ctx.chat?.type)
   } catch (err) {
     safeStderr(`telegram channel: dropped.log failed: ${err}\n`)
   }
