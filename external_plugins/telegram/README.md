@@ -232,7 +232,13 @@ stderr line, delivery unchanged.
   `kind`, `text` (caption for media; `start=<INVITE>` redaction), optional `file_id`,
   `thread_id` (the forum topic of the sent message, its `message_thread_id`, so a topic read
   includes our replies), `of_msg_id` (edits), `backfilled`. A sibling file: readers of `YYYY-MM.jsonl` see no change.
-  A failed send writes nothing; a write error is one stderr JSON line
+  A `send*` whose outcome is unknown (HTTP 5xx, a network error, a timeout) writes one line to the
+  sibling `<root>/<chat>/<YYYY-MM>.unconfirmed.jsonl` (month of the attempt start): `ts` (attempt
+  start), `chat_id`, `direction:"out"`, `via`, `outcome:"unknown"`, `error_class` (`http_<code>` |
+  `net_<Name>` | `timeout`), `kind`, `text` — no `msg_id` or `file_id`, since the message may not exist.
+  Same chat membership, `start=<INVITE>` redaction, dirs and 0600 as the out line. 4xx (incl. 429),
+  could-not-connect (refused, DNS) and edits write nothing; the caller still gets the same error or
+  response. A write error is one stderr JSON line
   `{ts, component, error_class, action_taken}` and the send's result is returned unchanged.
 - **Kept files.** Every incoming file of a stored line (tg-archive: delivered, buffered or
   allowed-but-not-woken; tg-business: listed chats) and every file we send is saved to
