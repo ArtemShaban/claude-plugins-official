@@ -86,8 +86,19 @@ function isMessage(r: unknown): r is Msg {
  */
 function richSendLabel(method: string, payload: unknown): { kind: string; text: string } | undefined {
   if (method !== 'sendRichMessage') return undefined
-  const md = (payload as { rich_message?: { markdown?: unknown } } | null)?.rich_message?.markdown
-  return typeof md === 'string' ? { kind: 'text', text: md } : undefined
+  const rich = (payload as { rich_message?: { markdown?: unknown } } | null)?.rich_message
+  const md = rich?.markdown
+  if (typeof md !== 'string') return undefined
+  return { kind: 'text', text: richOriginal.get(rich as object) ?? md }
+}
+
+/**
+ * The reply tool sends an ESCAPED markdown (escapeRichMarkdown, review r1 R1); the archive keeps what the agent wrote.
+ * Keyed by the very `rich_message` object handed to sendRichMessage (grammY passes it through to this transformer).
+ */
+const richOriginal = new WeakMap<object, string>()
+export function rememberRichOriginal(richMessage: object, original: string): void {
+  richOriginal.set(richMessage, original)
 }
 
 /** The out lines of one successful call (several for sendMediaGroup, none for a non-message result). */

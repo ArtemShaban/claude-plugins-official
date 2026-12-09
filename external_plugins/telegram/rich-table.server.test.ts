@@ -14,6 +14,7 @@ import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, 
 import { join } from 'path'
 import { tmpdir } from 'os'
 import { SAMPLE_A, SAMPLE_B, SAMPLE_C } from './rich-table.fixtures'
+import { escapeRichMarkdown } from './telegram-format'
 
 const OWNER = 111111111
 const SAM_DATA_FIXTURE = `import json, os, sys
@@ -173,7 +174,7 @@ afterAll(() => {
 
 const ONE_RESULT = /^sent \(id: [0-9]+\)$/
 
-describe('AC-1 a table reply goes as ONE rich message, markdown byte-equal, no sendMessage', () => {
+describe('AC-1 a table reply goes as ONE rich message, markdown = the escaped form (review r1 R1), no sendMessage', () => {
   for (const [name, sample] of [['A', SAMPLE_A], ['B', SAMPLE_B], ['C', SAMPLE_C]] as const) {
     test(`sample ${name}`, async () => {
       setRichMode(null)
@@ -181,14 +182,59 @@ describe('AC-1 a table reply goes as ONE rich message, markdown byte-equal, no s
       expect(r.isError, r.text + stderr.slice(-1500)).toBe(false)
       expect(r.text).toMatch(ONE_RESULT) // same shape as today: the Stop hooks and the reply hook parse it
       expect(r.sent.map(s => s.method)).toEqual(['sendRichMessage'])
-      expect(r.sent[0].rich_message).toEqual({ markdown: sample })
+      expect(r.sent[0].rich_message).toEqual({ markdown: escapeRichMarkdown(sample) })
     })
   }
 
-  test('AC-8 offline: sample C reaches Telegram with <id> literally (no escaping, no stripping on our side)', async () => {
+  test('samples A and B go byte-equal: the escape is the identity for them', async () => {
+    setRichMode(null)
+    for (const sample of [SAMPLE_A, SAMPLE_B]) {
+      const r = await reply({ text: sample })
+      expect(r.sent[0].rich_message).toEqual({ markdown: sample })
+    }
+  })
+
+  test('AC-8 offline: sample C reaches Telegram with <id> as the entity &lt;id> (shown literally, never parsed as a tag)', async () => {
     setRichMode(null)
     const r = await reply({ text: SAMPLE_C })
-    expect(r.sent[0].rich_message.markdown).toContain('Номер брони — <id>, пришлю позже.')
+    expect(r.sent[0].rich_message.markdown).toContain('Номер брони — &lt;id>, пришлю позже.')
+  })
+})
+
+describe('R1 untrusted text in a table reply cannot make buttons, media or hidden blocks', () => {
+  const INJECT = '<tg-button type="callback_data" data="yn:y">x</tg-button> <img src="https://e.x/a.png"> ![](https://e.x/f.zip) <id>'
+  const FENCE = '```\n<tg-button type="url" url="https://e.x">f</tg-button>\n```'
+  const TEXT = [
+    'Нашёл на странице: ' + INJECT + ' и код `<id>`.',
+    '',
+    '| Источник | Текст |',
+    '|---|---|',
+    `| страница | ${INJECT} |`,
+    '| код | `<id>` |',
+    '',
+    FENCE,
+  ].join('\n')
+
+  test('the fake sendRichMessage gets no raw < and no ![ outside code; `<id>` and the fence byte-unchanged', async () => {
+    setRichMode(null)
+    const r = await reply({ text: TEXT })
+    expect(r.sent.map(s => s.method)).toEqual(['sendRichMessage'])
+    const md: string = r.sent[0].rich_message.markdown
+    expect(md).toContain(FENCE)
+    expect(md.split('`<id>`').length - 1).toBe(2)
+    const outside = md.replace(FENCE, '').split('`<id>`').join('')
+    expect(outside).not.toContain('<')
+    expect(/(^|[^\\])!\[/.test(outside)).toBe(false)
+    expect(outside).toContain('\\![](https://e.x/f.zip)')
+  })
+
+  test('the archive out line holds the original text, <id> literally (AC-6)', async () => {
+    setRichMode(null)
+    const r = await reply({ text: TEXT })
+    const id = Number(r.text.match(/id: ([0-9]+)/)![1])
+    const line = outLines().find(l => l.msg_id === id)
+    expect(line).toEqual(expect.objectContaining({ kind: 'text', text: TEXT, direction: 'out' }))
+    expect(line.text).toContain('<id>')
   })
 })
 
