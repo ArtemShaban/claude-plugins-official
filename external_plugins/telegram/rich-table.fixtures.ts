@@ -27,15 +27,19 @@ export const SAMPLE_C = [
 ].join('\n')
 
 /**
- * The live probe (AC-7/AC-8 + review r1 m1, sam-data dev/analysis/2026-12-09-tg-tables-review.md): MAIN sends this
- * through the reply tool after the release. It covers the GFM behaviours that change our usual reply shape:
- * (1) lines split by single newlines, (2) a prose line right after a table, (3) `$` amounts, (4) `||` / `==` in
- * prose, and `<id>` in prose, in a table cell and in inline code (prose and cell).
+ * The live probe (architect sam-data dev/analysis/2026-12-09-tg-tables-architect.md «Live probe for MAIN»): MAIN sends
+ * this verbatim as ONE reply after the release. Lines split by single newlines, bold / italic / a list, tables A, B and
+ * «Поле» (with `<id>`, `<u>x</u>`, `$`, bold in cells), a prose line right under table A, `<id>` / `<u>x</u>` in prose
+ * and in code, `$` amounts, `||` / `==`, `![](url)`, a fenced block.
  */
 export const SAMPLE_PROBE = [
   'Проба таблиц. Строка 1: одна мысль.',
   'Строка 2: вторая мысль, одинарный перенос выше.',
   'Строка 3: третья мысль, одинарный перенос выше.',
+  '',
+  '**Жирный**, *курсив* и список:',
+  '- пункт один',
+  '- пункт два',
   '',
   SAMPLE_A,
   'Строка сразу после таблицы, без пустой строки.',
@@ -46,9 +50,17 @@ export const SAMPLE_PROBE = [
   '|---|---|',
   '| Бронь | <id> |',
   '| Код | `<id>` |',
+  '| Тег | <u>x</u> |',
   '| Цена | $154/$200 |',
+  '| Итог | **1 694** |',
   '',
   'Номер брони — <id>, в коде — `<id>`.',
+  'Тег в тексте: <u>x</u>, в коде: `<u>x</u>`.',
   'Деньги: $15k и $45k, лимит $154/$200.',
   'Палки и равно: a || b, x == y, ||это|| и ==это==.',
+  'Картинка-ссылка: ![](https://example.com/a.png)',
+  '',
+  '```',
+  '<u>x</u> в блоке кода',
+  '```',
 ].join('\n')

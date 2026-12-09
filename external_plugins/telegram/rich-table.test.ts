@@ -1,103 +1,209 @@
 /**
  * Tables as native Telegram tables (rich messages, Bot API 10.1) — the pure parts.
- * Spec: sam-data dev/analysis/2026-12-09-tg-tables-spec.md §2, §3 (AC-6, AC-8 offline part).
+ * Architect decision (binding): sam-data dev/analysis/2026-12-09-tg-tables-architect.md §3 — the rich message carries
+ * OUR html (`markdownToTelegramHtml(text, { rich: true })`), never markdown: agent text is entity-escaped by
+ * construction, so quoted text can never become a tag. AC-INV, AC-VIS, AC-SHAPE, AC-TODAY (fence `"`), archive (RF-6).
  * Owner (tg 56986 item 5): «ну сделай по красоте...узнай как красиво телеграм может отображать и сделай красиво».
- *
- * - hasMarkdownTable: the SAME rule today's `<pre>` wrap uses (header row + separator row), one function.
- * - The archive of a rich send: kind text + the sent markdown (today: «(unsupported message)»), both the
- *   out line and the unconfirmed line.
  *
  * STATE ISOLATION: pure functions only; no file, no network, nothing under the real ~/Workspace or ~/.claude.
  */
 import { describe, test, expect } from 'bun:test'
-import { escapeRichMarkdown, hasMarkdownTable, markdownToTelegramHtml, RICH_MESSAGE_MAX } from './telegram-format'
+import { hasMarkdownTable, markdownToTelegramHtml, RICH_MESSAGE_MAX } from './telegram-format'
 import { outLinesFor, rememberRichOriginal, unconfirmedLineFor } from './chat-store'
 import { SAMPLE_A, SAMPLE_B, SAMPLE_C, SAMPLE_PROBE } from './rich-table.fixtures'
+import { REREVIEW_CASES, S1_INPUTS } from './rich-table.corpus'
 
-// Review r1 R1 (sam-data dev/analysis/2026-12-09-tg-tables-review.md): rich markdown «can contain arbitrary HTML» and
-// fetches `![](url)` media. Outside code: no raw `<`, every `![` and `$` backslash-escaped. Code stays byte-unchanged.
-const INJECT = [
-  '<tg-button type="callback_data" data="yn:y">x</tg-button>',
-  '<img src="https://e.x/a.png">',
-  '![](https://e.x/f.zip)',
-  '<id>',
-]
-/** The text outside code holds no raw `<`, no unescaped `![` and no unescaped `$`. */
-function neutral(s: string): boolean {
-  return !s.includes('<') && !/(^|[^\\])!\[/.test(s) && !/(^|[^\\])\$/.test(s)
+const rich = (s: string) => markdownToTelegramHtml(s, { rich: true })
+
+/**
+ * AC-INV checker: every `<…>` is one of OUR tags with only the attributes we emit; closing tags bare; attribute values
+ * hold no `"`, `<`, `>`; outside tags no `<`. null = clean, else the first violation.
+ */
+const ALLOWED: Record<string, RegExp> = {
+  a: /^ href="[^"<>]*"$/,
+  b: /^$/, i: /^$/, s: /^$/, pre: /^$/, blockquote: /^$/, table: /^$/, tr: /^$/, br: /^$/,
+  code: /^( class="language-[^"<>]*")?$/,
+  th: /^( align="(left|center|right)")?$/,
+  td: /^( align="(left|center|right)")?$/,
+}
+const TAG_RE = /<(\/?)([a-z0-9-]+)([^<>]*)>/g
+function violation(html: string): string | null {
+  for (const m of html.matchAll(TAG_RE)) {
+    const [all, close, name, attrs] = m
+    const rule = ALLOWED[name]
+    if (!rule) return 'tag ' + all
+    if (close ? attrs !== '' : !rule.test(attrs)) return 'attr ' + all
+  }
+  const rest = html.replace(TAG_RE, '')
+  const at = rest.indexOf('<')
+  return at < 0 ? null : 'stray < near ' + JSON.stringify(rest.slice(Math.max(0, at - 20), at + 30))
 }
 
-describe('escapeRichMarkdown — R1: untrusted text cannot make buttons, media or hidden blocks', () => {
-  test('identity for samples A and B (no <, no ![, no $)', () => {
-    expect(escapeRichMarkdown(SAMPLE_A)).toBe(SAMPLE_A)
-    expect(escapeRichMarkdown(SAMPLE_B)).toBe(SAMPLE_B)
+// Corpus part (2): the R1 payloads, each in prose, in a table cell, in inline code and in a fence.
+const R1_PAYLOADS = ['<tg-button type="callback_data" data="yn:y">x</tg-button>', '<img src="https://e.x/a.png">', '![](https://e.x/f.zip)', '<id>']
+const T = '| a | b |\n|---|---|\n'
+const r1Inputs = R1_PAYLOADS.flatMap(p => [
+  'Нашёл: ' + p + ' конец',
+  T + '| x | ' + p + ' |',
+  'код `' + p + '` и\n\n' + T + '| `' + p + '` | y |',
+  T + '| x | y |\n\n```\n' + p + '\n```',
+])
+// Corpus part (3): every input of the deleted escapeRichMarkdown tests (branch b369731: rich-table.test.ts + the
+// server R1 test). The old probe's lines are all inside the new SAMPLE_PROBE.
+const escaperInputs = [
+  SAMPLE_A, SAMPLE_B,
+  ['Вот что нашёл: ' + R1_PAYLOADS.join(' ') + ', код `<id>`.', '', '| Что | Значение |', '|---|---|',
+    ...R1_PAYLOADS.map(p => `| ${p} | \`<id>\` |`), '',
+    '```\n<tg-button type="url" url="https://e.x">f</tg-button> $5 ![](https://e.x/g.zip)\n```'].join('\n'),
+  '$15k и $45k, $154/$200', '\\$5 \\![a](b) \\#x', 'a \\<b> c', 'a \\\\<b>',
+  '~~~\n<a>\n~~~\n<b>', '```js\n<a>', '```\n<a>\n  ```  \n<b>',
+  '~~~\n```\n~~~\n<b>', '```x`y\n<b>', '  ```\n<b>\n  ```', 'a ` b\n`<b>`', '[a](x`y) `z` <b> `w`',
+  '[a](x "t\n`") `z` <b> `', '[r]: `x`\n`<b>`', '| `a | <b> | c` |', 'a ```\n<b>\n``` c', 'x\r```y`\r<b>',
+  'x\r```\r<b>\r```\r<c>',
+  SAMPLE_PROBE,
+  ['Нашёл на странице: ' + R1_PAYLOADS.join(' ') + ' и код `<id>`.', '', '| Источник | Текст |', '|---|---|',
+    `| страница | ${R1_PAYLOADS.join(' ')} |`, '| код | `<id>` |', '',
+    '```\n<tg-button type="url" url="https://e.x">f</tg-button>\n```'].join('\n'),
+]
+// Corpus part (5): seeded random docs, the architect's generator as is (runs/2026-12-09-tg-tables-architect/sim/inv.ts:
+// alphabet incl. `"`, U+E000, U+E001, digits, CR, CRLF; seed 42; about half inside a table row).
+const ALPHA = ['`', '``', '```', '|', '\\', '[', ']', '](', ']:', '!', '![', '$', '&', '&lt;', '&#96;', '<', '>', '"', '<b>', '</b>',
+  '<tg-button type="callback_data" data="yn:y">', '<img src="https://e.x/a.png">', 'https://e.x/', 'www.', 't.me/', '~~~', '#', '- ',
+  '> ', '*', '_', '~~', '\n', '\r\n', '\r', ' ', 'a', '', '', '0', '1', ' ', '(', ')', '"x"']
+function randomDocs(n: number): string[] {
+  let seed = 42
+  const rnd = (k: number) => { seed = (seed * 1103515245 + 12345) & 0x7fffffff; return seed % k }
+  const out: string[] = []
+  for (let k = 0; k < n; k++) {
+    let s = ''
+    const len = 5 + rnd(60)
+    for (let j = 0; j < len; j++) s += ALPHA[rnd(ALPHA.length)]
+    out.push(rnd(2) ? '| h | g |\n|---|--:|\n| ' + s + ' |' : s)
+  }
+  return out
+}
+const CORPUS: [string, string][] = [
+  ...S1_INPUTS.map((s, i): [string, string] => ['S1-' + (i + 1), s]),
+  ...r1Inputs.map((s, i): [string, string] => ['R1-' + i, s]),
+  ...escaperInputs.map((s, i): [string, string] => ['esc-' + i, s]),
+  ...Object.entries(REREVIEW_CASES),
+  ...randomDocs(5000).map((s, i): [string, string] => ['rand-' + i, s]),
+]
+
+describe('AC-INV: over the whole corpus our html holds only our tags — quoted text never becomes a tag', () => {
+  test('known-bad first: a fence info string with " must not add attributes to our <code> (RF-4)', () => {
+    const html = rich('```x" open tg-spoiler y="\ncode\n```')
+    expect(violation(html)).toBeNull()
+    expect(html).toBe('<pre><code class="language-x&quot; open tg-spoiler y=&quot;">code</code></pre>')
   })
 
-  test('the payloads in prose and in a table cell are neutralised; code is byte-unchanged', () => {
-    const fence = '```\n<tg-button type="url" url="https://e.x">f</tg-button> $5 ![](https://e.x/g.zip)\n```'
-    const text = [
-      'Вот что нашёл: ' + INJECT.join(' ') + ', код `<id>`.',
-      '',
-      '| Что | Значение |',
-      '|---|---|',
-      ...INJECT.map(p => `| ${p} | \`<id>\` |`),
-      '',
-      fence,
-    ].join('\n')
-    const out = escapeRichMarkdown(text)
-    expect(out).toContain(fence) // the fence: byte-unchanged
-    expect(out.split('`<id>`').length - 1).toBe(1 + INJECT.length) // every inline `<id>`: byte-unchanged
-    const outside = out.replace(fence, '').split('`<id>`').join('')
-    expect(neutral(outside)).toBe(true)
-    expect(outside).toContain('&lt;tg-button type="callback_data" data="yn:y">x&lt;/tg-button>')
-    expect(outside).toContain('\\![](https://e.x/f.zip)')
-    expect(outside).toContain('| &lt;id> |')
+  test('rich mode: every corpus input, 0 violations', () => {
+    expect(CORPUS.length).toBeGreaterThanOrEqual(5000 + 15 + 16 + 24 + 12)
+    const bad = CORPUS.map(([name, s]) => [name, violation(rich(s))]).filter(([, why]) => why != null)
+    expect(bad.slice(0, 5)).toEqual([])
   })
 
-  test('$ amounts are escaped (rich markdown has $…$ formulas); already-escaped text stays as is', () => {
-    expect(escapeRichMarkdown('$15k и $45k, $154/$200')).toBe('\\$15k и \\$45k, \\$154/\\$200')
-    expect(escapeRichMarkdown('\\$5 \\![a](b) \\#x')).toBe('\\$5 \\![a](b) \\#x')
-    expect(escapeRichMarkdown('a \\<b> c')).toBe('a &lt;b> c') // \< → &lt; (no raw < at all)
-    expect(escapeRichMarkdown('a \\\\<b>')).toBe('a \\\\&lt;b>') // an escaped backslash does not escape the <
+  test('default mode (RF-4 holds in both modes): 0 violations over the same corpus', () => {
+    const bad = CORPUS.map(([name, s]) => [name, violation(markdownToTelegramHtml(s))]).filter(([, why]) => why != null)
+    expect(bad.slice(0, 5)).toEqual([])
   })
 
-  test('tilde fences and unclosed fences keep their content; a closed fence ends protection', () => {
-    expect(escapeRichMarkdown('~~~\n<a>\n~~~\n<b>')).toBe('~~~\n<a>\n~~~\n&lt;b>')
-    expect(escapeRichMarkdown('```js\n<a>')).toBe('```js\n<a>')
-    expect(escapeRichMarkdown('```\n<a>\n  ```  \n<b>')).toBe('```\n<a>\n  ```  \n&lt;b>')
-  })
-
-  // Conservative: where GFM may not parse what looks like code as code, escape it too.
-  test('no protection where GFM would pair or split the backticks differently', () => {
-    const cases = [
-      '~~~\n```\n~~~\n<b>', // a backtick line inside a tilde fence does not open a fence
-      '```x`y\n<b>', // a backtick in the info string: not a fence
-      '  ```\n<b>\n  ```', // indented fence opener (maybe inside a list item): not trusted
-      'a ` b\n`<b>`', // an open backtick pairs across the line in the same paragraph
-      '[a](x`y) `z` <b> `w`', // a backtick inside a link destination
-      '[a](x "t\n`") `z` <b> `', // ... inside a multi-line link title
-      '[r]: `x`\n`<b>`', // a reference definition in the chunk
-      '| `a | <b> | c` |', // a table cell split inside a code span
-      'a ```\n<b>\n``` c', // a mid-line ``` is not a fence opener
-      'x\r```y`\r<b>', // lone CR line endings: the opener line is checked on its own
-    ]
-    for (const c of cases) expect(escapeRichMarkdown(c), JSON.stringify(c)).not.toContain('<b>')
-    // lone CR is a line ending for GFM too: a real fence written with CR keeps its content
-    expect(escapeRichMarkdown('x\r```\r<b>\r```\r<c>')).toBe('x\r```\r<b>\r```\r&lt;c>')
-  })
-
-  test('the probe text: <id> escaped in prose and cell, kept in inline code; $ escaped; tables intact', () => {
-    const out = escapeRichMarkdown(SAMPLE_PROBE)
-    expect(out).toContain('Номер брони — &lt;id>, в коде — `<id>`.')
-    expect(out).toContain('| Бронь | &lt;id> |')
-    expect(out).toContain('| Код | `<id>` |')
-    expect(out).toContain('Деньги: \\$15k и \\$45k, лимит \\$154/\\$200.')
-    expect(out).toContain(SAMPLE_A)
-    expect(out).toContain(SAMPLE_B)
-    expect(out).toContain('Палки и равно: a || b, x == y, ||это|| и ==это==.')
+  test('the corpus does exercise tables: over a third of the inputs come out with a <table>', () => {
+    expect(CORPUS.filter(([, s]) => rich(s).includes('<table>')).length).toBeGreaterThan(CORPUS.length / 3)
   })
 })
 
+describe('AC-VIS: what the person sees stays what the agent wrote', () => {
+  test('<id> → &lt;id&gt; in prose, in a cell, in inline code in prose and in a cell', () => {
+    const h = rich('Бронь <id>, код `<id>`.\n\n' + T + '| <id> | `<id>` |')
+    expect(h).toContain('Бронь &lt;id&gt;, код <code>&lt;id&gt;</code>.')
+    expect(h).toContain('<td>&lt;id&gt;</td><td><code>&lt;id&gt;</code></td>')
+  })
+
+  test('<u>x</u> → escaped in prose, inline code and a fence', () => {
+    const h = rich('Тег <u>x</u>, `<u>x</u>`\n\n```\n<u>x</u>\n```\n\n' + T + '| <u>x</u> | y |')
+    expect(h).toContain('Тег &lt;u&gt;x&lt;/u&gt;, <code>&lt;u&gt;x&lt;/u&gt;</code>')
+    expect(h).toContain('<pre><code>&lt;u&gt;x&lt;/u&gt;</code></pre>')
+    expect(h).toContain('<td>&lt;u&gt;x&lt;/u&gt;</td>')
+    expect(h).not.toContain('<u>')
+  })
+
+  test('![](url) → &#33;[](url) in prose and in a cell (RF-5)', () => {
+    expect(rich('![](https://e.x/f.zip)')).toBe('&#33;[](https://e.x/f.zip)')
+    expect(rich(T + '| ![](https://e.x/f.zip) | y |')).toContain('<td>&#33;[](https://e.x/f.zip)</td>')
+  })
+
+  test('$ is not escaped (RF-7)', () => {
+    expect(rich('$15k и $45k')).toBe('$15k и $45k')
+    expect(rich(T + '| $154/$200 | y |')).toContain('<td>$154/$200</td>')
+  })
+
+  test("S1's t.me tg-button cell → a <td> whose text shows the tag literally", () => {
+    const h = rich(S1_INPUTS[7])
+    expect(h).toContain('<td>https://t.me/<code>&lt;tg-button type="callback_data" data="yn:y"&gt;Да&lt;/tg-button&gt;</code></td>')
+    expect(h).not.toContain('<tg-button')
+  })
+
+  test('\\| in a cell is a literal |; a link, emphasis and code in a cell are converted on their own; no cell dropped', () => {
+    const h = rich('| a | b | c |\n|---|---|---|\n| x \\| y | **b** [l](https://e.x/q) | `c` | extra |')
+    expect(h).toBe('<table><tr><th>a</th><th>b</th><th>c</th></tr>'
+      + '<tr><td>x | y</td><td><b>b</b> <a href="https://e.x/q">l</a></td><td><code>c</code></td><td>extra</td></tr></table>')
+  })
+})
+
+describe('AC-SHAPE: the samples and the probe', () => {
+  test('sample A → one <table>: 3 <th> (IDR, USD right), 3 rows of <td> (numbers right), nothing else', () => {
+    const r = (a: string, b: string, c: string, t: string) =>
+      `<tr><${t}>${a}</${t}><${t} align="right">${b}</${t}><${t} align="right">${c}</${t}></tr>`
+    expect(rich(SAMPLE_A)).toBe('<table>' + r('Статья', 'IDR', 'USD', 'th') + r('Вилла, месяц', '25 000 000', '1 540', 'td')
+      + r('Байк', '2 500 000', '154', 'td') + r('Итого', '27 500 000', '1 694', 'td') + '</table>')
+  })
+
+  test('sample B → 6 columns, rating centre, the link in the last cell of row 1', () => {
+    const h = rich(SAMPLE_B)
+    const rows = h.match(/<tr>.*?<\/tr>/g)!
+    expect(rows.length).toBe(4)
+    for (const row of rows) expect(row.match(/<t[hd][ >]/g)!.length).toBe(6)
+    expect(rows[0]).toContain('<th align="center">Рейтинг</th>')
+    expect(rows[0]).toContain('<th align="right">Цена/ночь</th>')
+    expect(rows[1]).toContain('<td align="center">9.1</td>')
+    expect(rows[1]).toMatch(/<td><a href="https:\/\/example\.com\/alila">сайт<\/a><\/td><\/tr>$/)
+  })
+
+  test('sample C → <b>Итог</b>, two • lines split by <br>, &lt;id&gt;, the table', () => {
+    expect(rich(SAMPLE_C)).toBe('<b>Итог</b> по месяцу:<br><br>• вилла<br>• байк<br><br>Номер брони — &lt;id&gt;, пришлю позже.\n'
+      + rich(SAMPLE_A))
+  })
+
+  test('the probe: lines 1–3 split by <br>; text right after table A; no <br> next to a block; the fence keeps its text', () => {
+    const h = rich(SAMPLE_PROBE)
+    expect(h.startsWith('Проба таблиц. Строка 1: одна мысль.<br>Строка 2: вторая мысль, одинарный перенос выше.<br>'
+      + 'Строка 3: третья мысль, одинарный перенос выше.<br><br><b>Жирный</b>, <i>курсив</i> и список:<br>• пункт один<br>'
+      + '• пункт два\n<table>')).toBe(true)
+    expect(h).toContain('</table>\nСтрока сразу после таблицы, без пустой строки.\n<table>')
+    expect(h.match(/<table>/g)!.length).toBe(3)
+    expect(h).toContain('<tr><td>Итог</td><td><b>1 694</b></td></tr>')
+    expect(h).toContain('Палки и равно: a || b, x == y, ||это|| и ==это==.<br>Картинка-ссылка: &#33;[](https://example.com/a.png)\n<pre>')
+    expect(h.endsWith('<pre><code>&lt;u&gt;x&lt;/u&gt; в блоке кода</code></pre>')).toBe(true)
+    expect(h).not.toMatch(/<br>\s*<\/?(table|pre|blockquote)>|<\/?(table|pre|blockquote)>\s*<br>/)
+  })
+
+  test('RF-3: a blank line is an empty line; quotes and multi-line fences keep their shape', () => {
+    expect(rich('a\nb\n\nc')).toBe('a<br>b<br><br>c')
+    expect(rich('x\n\n> q1\n> q2\n\ny')).toBe('x\n<blockquote>q1<br>q2</blockquote>\ny')
+    expect(rich('x\n```\nl1\nl2\n```\ny')).toBe('x\n<pre><code>l1\nl2</code></pre>\ny')
+  })
+})
+
+describe('AC-TODAY: the default mode is unchanged except the fence-language quote (RF-4)', () => {
+  test('a fence language with " now carries &quot;', () => {
+    expect(markdownToTelegramHtml('```a"b\nx\n```')).toBe('<pre><code class="language-a&quot;b">x</code></pre>')
+  })
+
+  test('newlines stay newlines in the default mode', () => {
+    expect(markdownToTelegramHtml('a\nb\n\nc')).toBe('a\nb\n\nc')
+  })
+})
 
 describe('hasMarkdownTable — the one table rule', () => {
   test('samples A, B, C hold a table', () => {
@@ -131,33 +237,27 @@ const NOW = new Date('2026-12-09T10:00:00.000Z')
 // What Telegram returns for sendRichMessage: a Message with rich_message and NO text.
 const richResult = (id: number) => ({ message_id: id, date: 1796800000, chat: { id: 111111111, type: 'private' }, rich_message: { blocks: [] } })
 
-describe('archive of a rich send (AC-6)', () => {
-  test('out line: kind text, text = the sent markdown byte-for-byte (<id> kept literally, AC-8 offline)', () => {
-    const lines = outLinesFor('sendRichMessage', { chat_id: '111111111', rich_message: { markdown: SAMPLE_C } }, richResult(5), NOW)
+describe('archive of a rich send (AC-6, RF-6)', () => {
+  test('out and unconfirmed lines: kind text, the agent\'s original text (WeakMap), not the html that was sent', () => {
+    const rm = { html: rich(SAMPLE_C) }
+    rememberRichOriginal(rm, SAMPLE_C)
+    const lines = outLinesFor('sendRichMessage', { chat_id: '111111111', rich_message: rm }, richResult(5), NOW)
     expect(lines.length).toBe(1)
     expect(lines[0].line.kind).toBe('text')
     expect(lines[0].line.text).toBe(SAMPLE_C)
     expect(lines[0].line.text).toContain('<id>')
     expect(lines[0].line.msg_id).toBe(5)
-  })
-
-  test('R1: the archive keeps the agent\'s original text, not the escaped markdown that was sent', () => {
-    const rich = { markdown: escapeRichMarkdown(SAMPLE_C) }
-    rememberRichOriginal(rich, SAMPLE_C)
-    expect(rich.markdown).not.toBe(SAMPLE_C)
-    const lines = outLinesFor('sendRichMessage', { chat_id: '111111111', rich_message: rich }, richResult(6), NOW)
-    expect(lines[0].line.text).toBe(SAMPLE_C)
-    const u = unconfirmedLineFor('sendRichMessage', { chat_id: '111111111', rich_message: rich }, NOW, 'timeout')
+    const u = unconfirmedLineFor('sendRichMessage', { chat_id: '111111111', rich_message: rm }, NOW, 'timeout')
+    expect(u?.line.kind).toBe('text')
     expect(u?.line.text).toBe(SAMPLE_C)
   })
 
-  test('unconfirmed line of a rich send carries the same text', () => {
-    const u = unconfirmedLineFor('sendRichMessage', { chat_id: '111111111', rich_message: { markdown: SAMPLE_A } }, NOW, 'timeout')
-    expect(u?.line.kind).toBe('text')
-    expect(u?.line.text).toBe(SAMPLE_A)
+  test('no remembered original → the sent html is the label (richSendLabel reads html)', () => {
+    const u = unconfirmedLineFor('sendRichMessage', { chat_id: '111111111', rich_message: { html: '<b>x</b>' } }, NOW, 'timeout')
+    expect(u?.line).toEqual(expect.objectContaining({ kind: 'text', text: '<b>x</b>' }))
   })
 
-  test('other sends keep their label (a plain sendMessage, a rich message without markdown)', () => {
+  test('other sends keep their label (a plain sendMessage, a rich message without html)', () => {
     const plain = outLinesFor('sendMessage', { chat_id: '1', text: 'hi' }, { message_id: 1, date: 1, chat: { id: 1 }, text: 'hi' }, NOW)
     expect(plain[0].line).toEqual(expect.objectContaining({ kind: 'text', text: 'hi' }))
     const blocks = outLinesFor('sendRichMessage', { chat_id: '1', rich_message: { blocks: [] } }, richResult(2), NOW)
