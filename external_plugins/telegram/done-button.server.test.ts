@@ -82,6 +82,8 @@ let updatesFile: string
 let stateDirG: string
 let tmpX: string // the server's TMPDIR (r1 f4: removing it makes the settings reader throw synchronously)
 let flipFile: string // r1 f8: while it exists, the fake Bot API turns queue-keyboard off on the next send
+let editParseFailFile: string // tg-edit-buttons: while it exists, a formatted editMessageText is refused (parse error)
+let editDropKbFile: string // tg-edit-buttons: while it exists, editMessageText returns the Message without a keyboard
 const notifications: any[] = []
 let nextUpdate = 1
 let child: ReturnType<typeof Bun.spawn> | null = null
@@ -141,6 +143,8 @@ beforeAll(async () => {
   tmpX = join(dir, 'tmpx')
   mkdirSync(tmpX, { recursive: true })
   flipFile = join(dir, 'flip-queue')
+  editParseFailFile = join(dir, 'edit-parse-fail')
+  editDropKbFile = join(dir, 'edit-drop-kb')
   writeFileSync(join(stateDir, 'access.json'), JSON.stringify({
     dmPolicy: 'allowlist', allowFrom: [String(OWNER), String(OTHER)], pending: {}, textChunkLimit: 20, chunkMode: 'length',
     groups: {
@@ -170,8 +174,11 @@ const LOG = ${JSON.stringify(callsLog)}
 const UPDATES = ${JSON.stringify(updatesFile)}
 const FLIP = ${JSON.stringify(flipFile)}
 const DEFAULTS = ${JSON.stringify(defaultsFile)}
+const EDIT_PARSE_FAIL = ${JSON.stringify(editParseFailFile)}
+const EDIT_DROP_KB = ${JSON.stringify(editDropKbFile)}
 let next = 700
-const fake = async (url: any, init?: any) => {
+const inline = (p: any) => (p?.reply_markup?.inline_keyboard ? { reply_markup: { inline_keyboard: p.reply_markup.inline_keyboard } } : {})
+const fake =async (url: any, init?: any) => {
   const method = String(url).split('/').pop()!
   let payload: any = {}
   try { payload = JSON.parse(init?.body ?? '{}') } catch {}
@@ -184,14 +191,30 @@ const fake = async (url: any, init?: any) => {
     writeFileSync(UPDATES, '[]')
     result = q
   }
-  else if (method === 'answerCallbackQuery' || method === 'editMessageReplyMarkup') {
+  else if (method === 'answerCallbackQuery') {
     appendFileSync(LOG, JSON.stringify({ method, text: payload.text ?? null, chat_id: payload.chat_id ?? null, reply_markup: payload.reply_markup ?? null }) + '\\n')
+  }
+  else if (method === 'editMessageReplyMarkup') {
+    appendFileSync(LOG, JSON.stringify({ method, text: payload.text ?? null, chat_id: payload.chat_id ?? null, reply_markup: payload.reply_markup ?? null }) + '\\n')
+    // tg-edit-buttons AC-8: like Telegram, the edited Message comes back, with its inline keyboard.
+    result = { message_id: Number(payload.message_id), date: 1, edit_date: 2, chat: { id: Number(payload.chat_id), type: 'private' }, text: 'вопрос?', ...inline(payload) }
+  }
+  else if (method === 'editMessageText') {
+    // tg-edit-buttons AC-8: every edit payload is logged; the edited Message comes back with the inline keyboard
+    // that was sent. EDIT_PARSE_FAIL → a formatted (parse_mode) attempt is refused like Telegram's parse error;
+    // EDIT_DROP_KB → the Message comes back without a keyboard (AC-7).
+    appendFileSync(LOG, JSON.stringify({ method, text: payload.text, chat_id: payload.chat_id ?? null, message_id: payload.message_id ?? null, reply_markup: payload.reply_markup ?? null, parse_mode: payload.parse_mode ?? null }) + '\\n')
+    if (existsSync(EDIT_PARSE_FAIL) && payload.parse_mode) {
+      return new Response(JSON.stringify({ ok: false, error_code: 400, description: "Bad Request: can't parse entities: test" }), { headers: { 'content-type': 'application/json' } })
+    }
+    result = { message_id: Number(payload.message_id), date: 1, edit_date: 2, chat: { id: Number(payload.chat_id), type: 'private' }, text: payload.text, ...(existsSync(EDIT_DROP_KB) ? {} : inline(payload)) }
   }
   else if (method.startsWith('send')) {
     appendFileSync(LOG, JSON.stringify({ method, text: payload.text, reply_markup: payload.reply_markup ?? null, parse_mode: payload.parse_mode ?? null, reply_parameters: payload.reply_parameters ?? null }) + '\\n')
     // r1 f8: the switch is turned off while this reply is in flight (after its first chunk went out).
     try { if (existsSync(FLIP)) { const d = JSON.parse(readFileSync(DEFAULTS, 'utf8')); d.defaults['queue-keyboard'].value = false; writeFileSync(DEFAULTS, JSON.stringify(d)); unlinkSync(FLIP) } } catch {}
-    result = { message_id: next++, date: 1, chat: { id: Number(payload.chat_id), type: 'private' }, text: payload.text }
+    // tg-edit-buttons AC-8: Telegram's Message carries an INLINE keyboard (Message.reply_markup), never a reply keyboard.
+    result = { message_id: next++, date: 1, chat: { id: Number(payload.chat_id), type: 'private' }, text: payload.text, ...inline(payload) }
   }
   return new Response(JSON.stringify({ ok: true, result }), { headers: { 'content-type': 'application/json' } })
 }
@@ -331,7 +354,7 @@ function calls(method: string): any[] {
   return sends().filter(s => s.method === method)
 }
 
-async function pressE2E(fromId: number, chat: { id: number; type: string }, data: string, keyboard: any[][]) {
+async function pressE2E(fromId: number, chat: { id: number; type: string }, data: string, keyboard: any[][], msgId = 233) {
   const before = { n: notifications.length, answers: calls('answerCallbackQuery').length, edits: calls('editMessageReplyMarkup').length, log: logLines().length }
   const id = nextUpdate++
   writeFileSync(updatesFile, JSON.stringify([{
@@ -339,7 +362,7 @@ async function pressE2E(fromId: number, chat: { id: number; type: string }, data
     callback_query: {
       id: `q${id}`, chat_instance: 'ci', data,
       from: { id: fromId, is_bot: false, first_name: 'x', username: 'artem' },
-      message: { message_id: 233, date: 1, chat, text: 'вопрос?', reply_markup: { inline_keyboard: keyboard } },
+      message: { message_id: msgId, date: 1, chat, text: 'вопрос?', reply_markup: { inline_keyboard: keyboard } },
     },
   }]))
   const until = Date.now() + 10000
@@ -610,5 +633,174 @@ describe('queue keyboard (D-1161) — plain reply into the owner DM', () => {
     expect(next.sent.length).toBe(1)
     expect(next.sent[0].reply_markup).toBeNull()
     restore()
+  })
+})
+
+// ── tg-edit-buttons: edit_message keeps the message's inline buttons ─────────────────────────────────────────
+// Spec sam-data dev/analysis/2026-12-09-tg-edit-buttons-spec.md AC-1…AC-8. Root: the edit handler sent no
+// reply_markup, and the Bot API reads a missing reply_markup as «no keyboard», so every edit removed the buttons.
+describe('edit_message keeps the inline buttons (tg-edit-buttons)', () => {
+  const KEPT = ' +buttons kept'
+  const NOT_KEPT = ' — buttons not kept: Telegram returned the message without them; send the button again in a new reply'
+  const doneKb = (label: string) => ({ inline_keyboard: [[{ text: label, callback_data: 'yn:d' }]] })
+  const YN = { inline_keyboard: [[{ text: 'Yes', callback_data: 'yn:y' }, { text: 'No', callback_data: 'yn:n' }]] } // no user.language → en
+  const dm = { id: OWNER, type: 'private' }
+  const idsOf = (t: string): number[] => {
+    const m = /\(ids?: ([0-9]+(?:, [0-9]+)*)/.exec(t)
+    if (!m) throw new Error(`no id in: ${t}`)
+    return m[1].split(',').map(x => Number(x.trim()))
+  }
+  async function edit(args: Record<string, unknown>): Promise<{ text: string; isError: boolean; edits: any[] }> {
+    const before = calls('editMessageText').length
+    const r = await rpc('tools/call', { name: 'edit_message', arguments: { chat_id: String(OWNER), ...args } })
+    const res = r.result ?? {}
+    return { text: res.content?.[0]?.text ?? JSON.stringify(r), isError: res.isError === true, edits: calls('editMessageText').slice(before) }
+  }
+  const clean = () => { rmSync(editParseFailFile, { force: true }); rmSync(editDropKbFile, { force: true }); setQueue('absent'); setSwitch(true) }
+
+  test('AC-1 done_button «Запустил» → edit_message → the editMessageText payload carries exactly the done keyboard; the result names kept buttons', async () => {
+    clean()
+    const r = await reply({ text: 'Запусти скрипт', done_button: 'Запустил' })
+    expect(r.text.endsWith(' +done button'), r.text).toBe(true)
+    const [id] = idsOf(r.text)
+    const e = await edit({ message_id: String(id), text: 'Запусти скрипт ещё раз' })
+    expect(e.isError, e.text + stderr.slice(-1000)).toBe(false)
+    expect(e.edits.length).toBe(1)
+    expect(e.edits[0].reply_markup).toEqual(doneKb('Запустил'))
+    expect(e.text).toBe(`edited (id: ${id})${KEPT}`)
+  })
+
+  test('AC-2 yes_no → edit_message → the payload carries the «Да / Нет» keyboard', async () => {
+    clean()
+    const r = await reply({ text: 'Отправить?', yes_no: true })
+    expect(r.text.endsWith(' +yes/no buttons'), r.text).toBe(true)
+    const [id] = idsOf(r.text)
+    const e = await edit({ message_id: String(id), text: 'Отправить этот текст?' })
+    expect(e.isError, e.text).toBe(false)
+    expect(e.edits.length).toBe(1)
+    expect(e.edits[0].reply_markup).toEqual(YN)
+    expect(e.text).toBe(`edited (id: ${id})${KEPT}`)
+  })
+
+  test('AC-3 checklist → a toggle → edit_message → the payload carries the checklist keyboard as last rendered', async () => {
+    clean()
+    const r = await reply({ text: 'Купить', checklist: ['хлеб', 'молоко'] })
+    expect(r.isError, r.text).toBe(false)
+    const [id] = idsOf(r.text)
+    const sentKb = r.sent[0].reply_markup.inline_keyboard
+    // Toggle item 0 through the real callback path; the toggle's own editMessageText renders the new keyboard.
+    const before = calls('editMessageText').length
+    const uid = nextUpdate++
+    writeFileSync(updatesFile, JSON.stringify([{
+      update_id: uid,
+      callback_query: {
+        id: `q${uid}`, chat_instance: 'ci', data: 'chk:0',
+        from: { id: OWNER, is_bot: false, first_name: 'x', username: 'artem' },
+        message: { message_id: id, date: 1, chat: dm, text: r.sent[0].text, reply_markup: { inline_keyboard: sentKb } },
+      },
+    }]))
+    const until = Date.now() + 10000
+    while (calls('editMessageText').length === before) {
+      if (Date.now() > until) throw new Error(`toggle not handled; stderr: ${stderr.slice(-1500)}`)
+      await new Promise(res => setTimeout(res, 25))
+    }
+    await new Promise(res => setTimeout(res, 100))
+    const toggled = calls('editMessageText').slice(before)
+    const rendered = toggled[toggled.length - 1].reply_markup
+    expect(rendered.inline_keyboard).not.toEqual(sentKb) // the toggle really changed the keyboard
+    const e = await edit({ message_id: String(id), text: 'Купить сегодня' })
+    expect(e.isError, e.text).toBe(false)
+    expect(e.edits.length).toBe(1)
+    expect(e.edits[0].reply_markup).toEqual(rendered)
+    expect(e.text).toBe(`edited (id: ${id})${KEPT}`)
+  })
+
+  for (const [name, args, parseFail, n, modes] of [
+    ['format auto (the formatted attempt)', {}, false, 1, ['HTML']],
+    ['format auto, plain fallback after a parse error', {}, true, 2, ['HTML', null]],
+    ['format text', { format: 'text' }, false, 1, [null]],
+    ['format markdownv2', { format: 'markdownv2' }, false, 1, ['MarkdownV2']],
+  ] as const) {
+    test(`AC-4 ${name} → every editMessageText call carries the done keyboard`, async () => {
+      clean()
+      const r = await reply({ text: 'Сделай', done_button: 'Готово' })
+      const [id] = idsOf(r.text)
+      if (parseFail) writeFileSync(editParseFailFile, '')
+      try {
+        const e = await edit({ message_id: String(id), text: 'Сделай **это**', ...args })
+        expect(e.isError, e.text + stderr.slice(-1000)).toBe(false)
+        expect(e.edits.length).toBe(n)
+        expect(e.edits.map(x => x.parse_mode)).toEqual([...modes])
+        for (const x of e.edits) expect(x.reply_markup).toEqual(doneKb('Готово'))
+        expect(e.text).toBe(`edited (id: ${id})${KEPT}`)
+      } finally {
+        clean()
+      }
+    })
+  }
+
+  test('AC-5 pressed → edit_message carries the answered mark (yn:x), never yn:d; a second press is refused:answered with no envelope', async () => {
+    clean()
+    const r = await reply({ text: 'Запусти', done_button: 'Запустил' })
+    const [id] = idsOf(r.text)
+    const p = await pressE2E(OWNER, dm, 'yn:d', doneKb('Запустил').inline_keyboard, id)
+    expect(p.log[0]).toContain(' outcome=accepted ')
+    expect(p.edits.length).toBe(1)
+    const answered = p.edits[0].reply_markup
+    expect(JSON.stringify(answered)).toContain('"yn:x"')
+    const e = await edit({ message_id: String(id), text: 'Запусти, пожалуйста' })
+    expect(e.isError, e.text).toBe(false)
+    expect(e.edits.length).toBe(1)
+    expect(e.edits[0].reply_markup).toEqual(answered)
+    expect(JSON.stringify(e.edits[0].reply_markup)).not.toContain('yn:d')
+    expect(e.text).toBe(`edited (id: ${id})${KEPT}`)
+    // Telegram now shows only the answered mark; pressing it again changes nothing.
+    const p2 = await pressE2E(OWNER, dm, 'yn:x', answered.inline_keyboard, id)
+    expect(p2.log.length).toBe(1)
+    expect(p2.log[0]).toContain(' outcome=refused:answered ')
+    expect(p2.notes.filter(n => n.meta?.via === 'button')).toEqual([])
+    expect(p2.edits).toEqual([])
+  })
+
+  test('AC-6 a plain reply (queue keyboard off) → edit → no reply_markup, the result exactly «edited (id: N)»', async () => {
+    clean()
+    const r = await reply({ text: 'просто текст' })
+    expect(r.sent[0].reply_markup).toBeNull()
+    const [id] = idsOf(r.text)
+    const e = await edit({ message_id: String(id), text: 'просто другой текст' })
+    expect(e.isError, e.text).toBe(false)
+    expect(e.edits.length).toBe(1)
+    expect(e.edits[0].reply_markup).toBeNull()
+    expect(e.text).toBe(`edited (id: ${id})`)
+  })
+
+  test('AC-6 a multi-chunk done_button reply → edit of its FIRST chunk → no reply_markup', async () => {
+    clean()
+    const r = await reply({ text: LONG, done_button: 'Готово' })
+    const ids = idsOf(r.text)
+    expect(ids.length).toBeGreaterThanOrEqual(3)
+    const e = await edit({ message_id: String(ids[0]), text: 'первый кусок' })
+    expect(e.isError, e.text).toBe(false)
+    expect(e.edits.length).toBe(1)
+    expect(e.edits[0].reply_markup).toBeNull()
+    expect(e.text).toBe(`edited (id: ${ids[0]})`)
+  })
+
+  test('AC-7 the keyboard was passed but Telegram returns the message without it → the result says «buttons not kept»; the next edit passes none', async () => {
+    clean()
+    const r = await reply({ text: 'Сделай', done_button: 'Готово' })
+    const [id] = idsOf(r.text)
+    writeFileSync(editDropKbFile, '')
+    try {
+      const e = await edit({ message_id: String(id), text: 'Сделай иначе' })
+      expect(e.isError, e.text).toBe(false)
+      expect(e.edits[0].reply_markup).toEqual(doneKb('Готово'))
+      expect(e.text).toBe(`edited (id: ${id})${NOT_KEPT}`)
+    } finally {
+      clean()
+    }
+    const e2 = await edit({ message_id: String(id), text: 'Сделай ещё иначе' })
+    expect(e2.edits[0].reply_markup).toBeNull()
+    expect(e2.text).toBe(`edited (id: ${id})`)
   })
 })
