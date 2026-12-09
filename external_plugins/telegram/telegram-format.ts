@@ -104,6 +104,132 @@ export function hasMarkdownTable(text: string): boolean {
 export const RICH_MESSAGE_MAX = 32768
 
 /**
+ * Rich markdown «can contain arbitrary HTML» (Bot API, Rich Message Formatting Options): `<tg-button>`, `<img>`,
+ * `<details>` … and `![](url)` fetches the URL as a media block. A reply may quote untrusted text, so before
+ * sendRichMessage (review sam-data dev/analysis/2026-12-09-tg-tables-review.md R1), outside code:
+ *   `<` → `&lt;` (no raw `<` left; `\<` → `&lt;` too) · `![` → `\![` · `$` → `\$` (`$…$` is a formula; money is
+ *   our main table content).
+ * Code stays byte-unchanged, but only where GFM surely parses code; when unsure, escape (a stray `&lt;` inside code
+ * is cosmetic, a raw tag outside code is a button):
+ *   - a fence opens on a line starting at column 0 with ``` (info string without backticks) or ~~~, and closes on a
+ *     line of up to 3 spaces + at least as many of the same char + only spaces/tabs; unclosed → to the end (GFM).
+ *   - an inline code span is kept only if, in its blank-line-separated chunk, every line pairs all its backtick
+ *     runs inside each `|`-segment (a table splits cells inside code spans), the chunk holds no `]:` and each `](`
+ *     link there surely closes with no backtick (a link destination, title or reference definition can swallow a
+ *     backtick and shift the pairing — plainLinks).
+ */
+export function escapeRichMarkdown(text: string): string {
+  const parts = text.split(/(\r\n|\r|\n)/) // GFM line endings; parts = line, sep, line, sep, …, line
+  const lines: string[] = []
+  const seps: string[] = []
+  for (let k = 0; k < parts.length; k += 2) { lines.push(parts[k]); seps.push(parts[k + 1] ?? '') }
+  const out = lines.slice()
+  let chunk: number[] = []
+  const flush = () => {
+    const safe = chunk.every(k => !lines[k].includes(']:') && plainLinks(lines[k]) && lineSpans(lines[k]) != null)
+    for (const k of chunk) out[k] = escapeOutsideSpans(lines[k], safe ? lineSpans(lines[k])! : [])
+    chunk = []
+  }
+  let i = 0
+  while (i < lines.length) {
+    const open = /^(`{3,})[^`]*$/.exec(lines[i]) ?? /^(~{3,})/.exec(lines[i])
+    if (open) {
+      flush()
+      const close = new RegExp(`^ {0,3}${open[1][0]}{${open[1].length},}[ \\t]*$`)
+      i++
+      while (i < lines.length && !close.test(lines[i])) i++
+      i++ // past the closing line (or the end)
+      continue
+    }
+    if (/^[ \t]*$/.test(lines[i])) flush()
+    else chunk.push(i)
+    i++
+  }
+  flush()
+  return out.map((l, k) => l + seps[k]).join('')
+}
+
+const ASCII_PUNCT = /[!-\/:-@\[-`{-~]/
+
+/**
+ * The inline code spans of one line as [start, end) ranges, with GFM pairing (a run of n backticks closes at the
+ * next run of exactly n; `\` escapes punctuation outside code), done per `|`-segment. null = some run is unpaired.
+ */
+function lineSpans(line: string): [number, number][] | null {
+  const spans: [number, number][] = []
+  let segStart = 0
+  for (let p = 0; p <= line.length; p++) {
+    if (p < line.length && !(line[p] === '|' && !escapedAt(line, p))) continue
+    const seg = line.slice(segStart, p)
+    let i = 0
+    while (i < seg.length) {
+      if (seg[i] === '\\' && i + 1 < seg.length && ASCII_PUNCT.test(seg[i + 1])) { i += 2; continue }
+      if (seg[i] !== '`') { i++; continue }
+      let j = i
+      while (j < seg.length && seg[j] === '`') j++
+      const n = j - i
+      let k = j
+      let close = -1
+      while (k < seg.length) {
+        if (seg[k] !== '`') { k++; continue }
+        let m = k
+        while (m < seg.length && seg[m] === '`') m++
+        if (m - k === n) { close = k; break }
+        k = m
+      }
+      if (close < 0) return null
+      spans.push([segStart + i, segStart + close + n])
+      i = close + n
+    }
+    segStart = p + 1
+  }
+  return spans
+}
+
+/**
+ * Every `](` on the line starts a link destination that surely closes on this line with no backtick in it: the text
+ * up to the next whitespace holds no backtick and more `)` than `(`. Otherwise (a backtick in the destination, a
+ * title, a destination running on) the link may swallow a backtick and shift the code-span pairing.
+ */
+function plainLinks(line: string): boolean {
+  for (let p = line.indexOf(']('); p >= 0; p = line.indexOf('](', p + 2)) {
+    const dest = /^\S*/.exec(line.slice(p + 2))![0]
+    if (dest.includes('`')) return false
+    if (dest.split(')').length <= dest.split('(').length) return false
+  }
+  return true
+}
+
+/** Is line[p] backslash-escaped (an odd number of backslashes right before it)? */
+function escapedAt(line: string, p: number): boolean {
+  let b = 0
+  while (p - 1 - b >= 0 && line[p - 1 - b] === '\\') b++
+  return b % 2 === 1
+}
+
+function escapeOutsideSpans(line: string, spans: [number, number][]): string {
+  let o = ''
+  let from = 0
+  for (const [s, e] of spans) { o += escapePlain(line.slice(from, s)) + line.slice(s, e); from = e }
+  return o + escapePlain(line.slice(from))
+}
+
+function escapePlain(s: string): string {
+  let o = ''
+  for (let i = 0; i < s.length; i++) {
+    const c = s[i]
+    if (c === '\\' && i + 1 < s.length && ASCII_PUNCT.test(s[i + 1])) {
+      o += s[i + 1] === '<' ? '&lt;' : c + s[i + 1]
+      i++
+    } else if (c === '<') o += '&lt;'
+    else if (c === '$') o += '\\$'
+    else if (c === '!' && s[i + 1] === '[') o += '\\!'
+    else o += c
+  }
+  return o
+}
+
+/**
  * Block-level transforms over ALREADY html-escaped text: blockquotes,
  * headers, horizontal rules, unordered-list bullets. Runs after escapeHtml()
  * so '>' has become the literal string "&gt;" — that's why the blockquote

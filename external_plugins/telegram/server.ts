@@ -60,11 +60,11 @@ import {
   writeContextBufferFile,
   type BufferEntry,
 } from './group-buffer'
-import { sendWithAutoFormat, buildVoiceCaption, hasMarkdownTable, RICH_MESSAGE_MAX } from './telegram-format'
+import { sendWithAutoFormat, buildVoiceCaption, escapeRichMarkdown, hasMarkdownTable, RICH_MESSAGE_MAX } from './telegram-format'
 import { appendArchive, archiveRoot, inboundTopicName, isTopicServiceMessage, learnTopicName, messageContextMeta, senderDisplayMeta, viaBotMeta } from './tg-archive'
 import { createSecretary, directResultText, loadSecretaryState, previewResultText, secretaryRoot, type SecretaryApi } from './secretary'
 import { isWatched as isTopicWatched, topicWatch, wakeLine as topicWakeLine } from './topic-watch'
-import { catchUp, createKeeper, createOutStore, isOwnDeliveredMedia, type Download } from './chat-store'
+import { catchUp, createKeeper, createOutStore, isOwnDeliveredMedia, rememberRichOriginal, type Download } from './chat-store'
 import { clipUtf16, safeName } from './text-clip'
 import { CO_OWNERS_FILE, SUFFIX_DONE_NOT_HERE, SUFFIX_DONE_OFF, SUFFIX_DONE_ON, SUFFIX_NOT_HERE, SUFFIX_OFF, SUFFIX_ON, buttonsCanCount, createButtonsLog, doneKeyboard, handleYesNoPress, readCoOwners, settingOn, wantsDoneButton, wantsYesNo, yesNoButtonsOn, yesNoKeyboard } from './yes-no'
 import { QUEUE_KEYBOARD_SWITCH, queueKeyboardFor } from './queue-keyboard'
@@ -1397,10 +1397,15 @@ mcp.setRequestHandler(CallToolRequestSchema, async req => {
           // markdown table goes as ONE Telegram rich message (Bot API 10.1) — a native table, never split. It carries
           // what a one-chunk reply would: thread, reply_to, the last-message markup. Refused or failed → one degrade
           // line and today's chunk path below (a formatting path must never drop a reply).
+          // Review r1 R1: rich markdown parses raw HTML (buttons, media) and `![](url)`; the text may quote untrusted
+          // content, so it goes escaped outside code (escapeRichMarkdown). The archive keeps the agent's original text.
           let richSent = false
-          if (format === 'auto' && text.length <= RICH_MESSAGE_MAX && hasMarkdownTable(text)) {
+          const richMd = format === 'auto' && hasMarkdownTable(text) ? escapeRichMarkdown(text) : undefined
+          if (richMd != null && richMd.length <= RICH_MESSAGE_MAX) {
+            const rich = { markdown: richMd }
+            rememberRichOriginal(rich, text)
             try {
-              const sent = await bot.api.sendRichMessage(chat_id, { markdown: text }, {
+              const sent = await bot.api.sendRichMessage(chat_id, rich, {
                 ...threadOpt,
                 ...(reply_to != null && replyMode !== 'off' ? { reply_parameters: { message_id: reply_to } } : {}),
                 ...lastMarkup,
