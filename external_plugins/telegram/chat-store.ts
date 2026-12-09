@@ -81,19 +81,19 @@ function isMessage(r: unknown): r is Msg {
 
 /**
  * A rich message (sendRichMessage, Bot API 10.1) comes back with `rich_message` blocks and no text, which labelOf
- * calls «(unsupported message)». Its archive text is the markdown we sent (tables spec 2026-12-09 §2 item 5):
- * the label of the send, or undefined for every other call.
+ * calls «(unsupported message)». Its archive text is what the agent wrote (remembered below), else the html we sent
+ * (tables spec 2026-12-09 §2 item 5): the label of the send, or undefined for every other call.
  */
 function richSendLabel(method: string, payload: unknown): { kind: string; text: string } | undefined {
   if (method !== 'sendRichMessage') return undefined
-  const rich = (payload as { rich_message?: { markdown?: unknown } } | null)?.rich_message
-  const md = rich?.markdown
-  if (typeof md !== 'string') return undefined
-  return { kind: 'text', text: richOriginal.get(rich as object) ?? md }
+  const rich = (payload as { rich_message?: { html?: unknown } } | null)?.rich_message
+  const html = rich?.html
+  if (typeof html !== 'string') return undefined
+  return { kind: 'text', text: richOriginal.get(rich as object) ?? html }
 }
 
 /**
- * The reply tool sends an ESCAPED markdown (escapeRichMarkdown, review r1 R1); the archive keeps what the agent wrote.
+ * The reply tool sends OUR html (markdownToTelegramHtml rich mode); the archive keeps what the agent wrote.
  * Keyed by the very `rich_message` object handed to sendRichMessage (grammY passes it through to this transformer).
  */
 const richOriginal = new WeakMap<object, string>()

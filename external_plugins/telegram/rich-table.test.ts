@@ -65,20 +65,21 @@ const escaperInputs = [
     `| страница | ${R1_PAYLOADS.join(' ')} |`, '| код | `<id>` |', '',
     '```\n<tg-button type="url" url="https://e.x">f</tg-button>\n```'].join('\n'),
 ]
-// Corpus part (5): seeded random docs, the architect's generator as is (runs/2026-12-09-tg-tables-architect/sim/inv.ts:
-// alphabet incl. `"`, U+E000, U+E001, digits, CR, CRLF; seed 42; about half inside a table row).
+// Corpus part (5): seeded random docs over the architect's alphabet (runs/2026-12-09-tg-tables-architect/sim/inv.ts:
+// incl. `"`, U+E000, U+E001, digits, CR, CRLF), every second one inside a table row. The LCG's high bits are used:
+// its low bit alternates, so `seed % 2` there put only ~24 of 5 000 docs in a table.
 const ALPHA = ['`', '``', '```', '|', '\\', '[', ']', '](', ']:', '!', '![', '$', '&', '&lt;', '&#96;', '<', '>', '"', '<b>', '</b>',
   '<tg-button type="callback_data" data="yn:y">', '<img src="https://e.x/a.png">', 'https://e.x/', 'www.', 't.me/', '~~~', '#', '- ',
   '> ', '*', '_', '~~', '\n', '\r\n', '\r', ' ', 'a', '', '', '0', '1', ' ', '(', ')', '"x"']
 function randomDocs(n: number): string[] {
   let seed = 42
-  const rnd = (k: number) => { seed = (seed * 1103515245 + 12345) & 0x7fffffff; return seed % k }
+  const rnd = (k: number) => { seed = (seed * 1103515245 + 12345) & 0x7fffffff; return (seed >>> 16) % k }
   const out: string[] = []
   for (let k = 0; k < n; k++) {
     let s = ''
     const len = 5 + rnd(60)
     for (let j = 0; j < len; j++) s += ALPHA[rnd(ALPHA.length)]
-    out.push(rnd(2) ? '| h | g |\n|---|--:|\n| ' + s + ' |' : s)
+    out.push(k % 2 ? '| h | g |\n|---|--:|\n| ' + s + ' |' : s)
   }
   return out
 }

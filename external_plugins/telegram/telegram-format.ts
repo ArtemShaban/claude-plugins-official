@@ -57,15 +57,19 @@ function isTableSeparatorRow(line: string): boolean {
  * We degrade gracefully: render the raw table text inside a monospace block
  * so columns still roughly line up, rather than emitting mangled prose (bare
  * '|' characters reflowed by Telegram's proportional font) or silently
- * dropping the content.
+ * dropping the content. A rich message does have tables: its `render` is richTable.
  */
-function extractTables(lines: string[], store: (html: string) => string): string[] {
+function extractTables(
+  lines: string[],
+  store: (html: string) => string,
+  render: (rows: string[]) => string = rows => `<pre>${escapeHtml(rows.join('\n'))}</pre>`,
+): string[] {
   const out: string[] = []
   let i = 0
   while (i < lines.length) {
     const end = tableEndAt(lines, i)
     if (end > 0) {
-      out.push(store(`<pre>${escapeHtml(lines.slice(i, end).join('\n'))}</pre>`))
+      out.push(store(render(lines.slice(i, end))))
       i = end
       continue
     }
@@ -102,132 +106,6 @@ export function hasMarkdownTable(text: string): boolean {
 
 /** Telegram's cap on one rich message (Bot API `sendRichMessage`): 32 768 characters. */
 export const RICH_MESSAGE_MAX = 32768
-
-/**
- * Rich markdown «can contain arbitrary HTML» (Bot API, Rich Message Formatting Options): `<tg-button>`, `<img>`,
- * `<details>` … and `![](url)` fetches the URL as a media block. A reply may quote untrusted text, so before
- * sendRichMessage (review sam-data dev/analysis/2026-12-09-tg-tables-review.md R1), outside code:
- *   `<` → `&lt;` (no raw `<` left; `\<` → `&lt;` too) · `![` → `\![` · `$` → `\$` (`$…$` is a formula; money is
- *   our main table content).
- * Code stays byte-unchanged, but only where GFM surely parses code; when unsure, escape (a stray `&lt;` inside code
- * is cosmetic, a raw tag outside code is a button):
- *   - a fence opens on a line starting at column 0 with ``` (info string without backticks) or ~~~, and closes on a
- *     line of up to 3 spaces + at least as many of the same char + only spaces/tabs; unclosed → to the end (GFM).
- *   - an inline code span is kept only if, in its blank-line-separated chunk, every line pairs all its backtick
- *     runs inside each `|`-segment (a table splits cells inside code spans), the chunk holds no `]:` and each `](`
- *     link there surely closes with no backtick (a link destination, title or reference definition can swallow a
- *     backtick and shift the pairing — plainLinks).
- */
-export function escapeRichMarkdown(text: string): string {
-  const parts = text.split(/(\r\n|\r|\n)/) // GFM line endings; parts = line, sep, line, sep, …, line
-  const lines: string[] = []
-  const seps: string[] = []
-  for (let k = 0; k < parts.length; k += 2) { lines.push(parts[k]); seps.push(parts[k + 1] ?? '') }
-  const out = lines.slice()
-  let chunk: number[] = []
-  const flush = () => {
-    const safe = chunk.every(k => !lines[k].includes(']:') && plainLinks(lines[k]) && lineSpans(lines[k]) != null)
-    for (const k of chunk) out[k] = escapeOutsideSpans(lines[k], safe ? lineSpans(lines[k])! : [])
-    chunk = []
-  }
-  let i = 0
-  while (i < lines.length) {
-    const open = /^(`{3,})[^`]*$/.exec(lines[i]) ?? /^(~{3,})/.exec(lines[i])
-    if (open) {
-      flush()
-      const close = new RegExp(`^ {0,3}${open[1][0]}{${open[1].length},}[ \\t]*$`)
-      i++
-      while (i < lines.length && !close.test(lines[i])) i++
-      i++ // past the closing line (or the end)
-      continue
-    }
-    if (/^[ \t]*$/.test(lines[i])) flush()
-    else chunk.push(i)
-    i++
-  }
-  flush()
-  return out.map((l, k) => l + seps[k]).join('')
-}
-
-const ASCII_PUNCT = /[!-\/:-@\[-`{-~]/
-
-/**
- * The inline code spans of one line as [start, end) ranges, with GFM pairing (a run of n backticks closes at the
- * next run of exactly n; `\` escapes punctuation outside code), done per `|`-segment. null = some run is unpaired.
- */
-function lineSpans(line: string): [number, number][] | null {
-  const spans: [number, number][] = []
-  let segStart = 0
-  for (let p = 0; p <= line.length; p++) {
-    if (p < line.length && !(line[p] === '|' && !escapedAt(line, p))) continue
-    const seg = line.slice(segStart, p)
-    let i = 0
-    while (i < seg.length) {
-      if (seg[i] === '\\' && i + 1 < seg.length && ASCII_PUNCT.test(seg[i + 1])) { i += 2; continue }
-      if (seg[i] !== '`') { i++; continue }
-      let j = i
-      while (j < seg.length && seg[j] === '`') j++
-      const n = j - i
-      let k = j
-      let close = -1
-      while (k < seg.length) {
-        if (seg[k] !== '`') { k++; continue }
-        let m = k
-        while (m < seg.length && seg[m] === '`') m++
-        if (m - k === n) { close = k; break }
-        k = m
-      }
-      if (close < 0) return null
-      spans.push([segStart + i, segStart + close + n])
-      i = close + n
-    }
-    segStart = p + 1
-  }
-  return spans
-}
-
-/**
- * Every `](` on the line starts a link destination that surely closes on this line with no backtick in it: the text
- * up to the next whitespace holds no backtick and more `)` than `(`. Otherwise (a backtick in the destination, a
- * title, a destination running on) the link may swallow a backtick and shift the code-span pairing.
- */
-function plainLinks(line: string): boolean {
-  for (let p = line.indexOf(']('); p >= 0; p = line.indexOf('](', p + 2)) {
-    const dest = /^\S*/.exec(line.slice(p + 2))![0]
-    if (dest.includes('`')) return false
-    if (dest.split(')').length <= dest.split('(').length) return false
-  }
-  return true
-}
-
-/** Is line[p] backslash-escaped (an odd number of backslashes right before it)? */
-function escapedAt(line: string, p: number): boolean {
-  let b = 0
-  while (p - 1 - b >= 0 && line[p - 1 - b] === '\\') b++
-  return b % 2 === 1
-}
-
-function escapeOutsideSpans(line: string, spans: [number, number][]): string {
-  let o = ''
-  let from = 0
-  for (const [s, e] of spans) { o += escapePlain(line.slice(from, s)) + line.slice(s, e); from = e }
-  return o + escapePlain(line.slice(from))
-}
-
-function escapePlain(s: string): string {
-  let o = ''
-  for (let i = 0; i < s.length; i++) {
-    const c = s[i]
-    if (c === '\\' && i + 1 < s.length && ASCII_PUNCT.test(s[i + 1])) {
-      o += s[i + 1] === '<' ? '&lt;' : c + s[i + 1]
-      i++
-    } else if (c === '<') o += '&lt;'
-    else if (c === '$') o += '\\$'
-    else if (c === '!' && s[i + 1] === '[') o += '\\!'
-    else o += c
-  }
-  return o
-}
 
 /**
  * Block-level transforms over ALREADY html-escaped text: blockquotes,
@@ -316,8 +194,14 @@ const LINK_RE = /\[([^[\]]+)\]\(([^\s)]+)\)/g
  * tags. That said, callers MUST still go through sendWithAutoFormat (below)
  * rather than call this directly for anything user-facing, since it is the
  * single place that also survives an unexpected internal throw.
+ *
+ * `rich: true` — the html of a Telegram rich message (Bot API 10.1 «Rich HTML style»; architect sam-data
+ * dev/analysis/2026-12-09-tg-tables-architect.md): the same pipeline and the same escaping, so agent text can never
+ * become a tag, plus exactly three differences: a table → `<table>` (richTable), a line break → `<br>` (rich html
+ * ignores single newlines), `![` → `&#33;[` (no media syntax reaches Telegram).
  */
-export function markdownToTelegramHtml(source: string): string {
+export function markdownToTelegramHtml(source: string, opts: { rich?: boolean } = {}): string {
+  const rich = opts.rich === true
   const placeholders: string[] = []
   const store = (html: string): string => {
     const token = `${placeholders.length}`
@@ -325,15 +209,26 @@ export function markdownToTelegramHtml(source: string): string {
     return token
   }
 
+  const restore = (html: string): string => html.replace(PLACEHOLDER_RE, (_m, idx: string) => placeholders[Number(idx)] ?? '')
+  // Links — protected BEFORE the emphasis pass so a URL containing '_' or '*' can't be misread as emphasis. The link
+  // label still gets its own (recursive) emphasis pass. Runs over already html-escaped text.
+  const inline = (escaped: string): string =>
+    processInline(escaped.replace(LINK_RE, (_m, label: string, url: string) => {
+      const safeUrl = url.replace(/"/g, '&quot;')
+      return store(`<a href="${safeUrl}">${processInline(label)}</a>`)
+    }))
+  const noMedia = (escaped: string): string => (rich ? escaped.replace(/!\[/g, '&#33;[') : escaped)
+
   let text = source
 
   // 1. Fenced code blocks — protect content verbatim (only & < > escaped),
   //    rendered with a language class when a fence language is given.
+  //    The language is an attribute value: `"` escaped too, so it can't add attributes (TG-FENCE-LANG-ATTR).
   text = text.replace(FENCE_RE, (_m, lang: string, code: string) => {
     const trimmed = code.replace(/\n$/, '')
     const langAttr = lang.trim()
     const inner = langAttr
-      ? `<pre><code class="language-${escapeHtml(langAttr)}">${escapeHtml(trimmed)}</code></pre>`
+      ? `<pre><code class="language-${escapeHtml(langAttr).replace(/"/g, '&quot;')}">${escapeHtml(trimmed)}</code></pre>`
       : `<pre><code>${escapeHtml(trimmed)}</code></pre>`
     return store(inner)
   })
@@ -344,32 +239,51 @@ export function markdownToTelegramHtml(source: string): string {
 
   // 3. GFM tables — degrade to a monospace block (see extractTables' doc
   //    comment). Done on raw (pre-escape) lines so escaping happens once,
-  //    inside the placeholder builder.
-  text = extractTables(text.split('\n'), store).join('\n')
+  //    inside the placeholder builder. Rich: a native table, each cell converted on its own.
+  text = extractTables(text.split('\n'), store, rich ? rows => richTable(rows, c => restore(inline(noMedia(escapeHtml(c))))) : undefined).join('\n')
 
   // 4. Escape everything that's left (ordinary prose + markdown syntax
   //    chars, none of which are & < > so they survive untouched).
-  text = escapeHtml(text)
+  text = noMedia(escapeHtml(text))
 
   // 5. Block-level structure: blockquotes / headers / hr / list bullets.
   text = processBlocks(text)
 
-  // 6. Links — protected BEFORE the inline emphasis pass so a URL
-  //    containing '_' or '*' can't be misread as emphasis. The link label
-  //    still gets its own (recursive) emphasis pass.
-  text = text.replace(LINK_RE, (_m, label: string, url: string) => {
-    const safeUrl = url.replace(/"/g, '&quot;')
-    return store(`<a href="${safeUrl}">${processInline(label)}</a>`)
-  })
+  // 6-7. Links, then inline emphasis over whatever prose remains (see `inline`).
+  text = inline(text)
 
-  // 7. Inline emphasis over whatever prose remains.
-  text = processInline(text)
+  // Rich: every line break is a <br> (code blocks are still placeholders, so their newlines stay).
+  if (rich) text = text.split('\n').join('<br>')
 
   // 8. Restore protected spans (code/tables/links) — fully-finalized HTML,
   //    never touched by steps 4-7.
-  text = text.replace(PLACEHOLDER_RE, (_m, idx: string) => placeholders[Number(idx)] ?? '')
+  text = restore(text)
+
+  // Rich: a block (table, code block, quote) already starts on its own line — no <br> next to it.
+  if (rich) text = text.replace(BR_BEFORE_BLOCK, '\n$1').replace(BR_AFTER_BLOCK, '$1\n')
 
   return text
+}
+
+const BLOCK_TAG = '<\\/?(?:table|pre|blockquote)>'
+const BR_BEFORE_BLOCK = new RegExp(`(?:\\s*<br>)+\\s*(${BLOCK_TAG})`, 'g')
+const BR_AFTER_BLOCK = new RegExp(`(${BLOCK_TAG})(?:\\s*<br>)+`, 'g')
+
+/**
+ * Rich mode: GFM table rows → one `<table>` (Bot API rich HTML): header cells `<th>`, body cells `<td>`, `align` from
+ * the separator (`:--` left, `:-:` center, `--:` right). `\|` is a literal `|`; a row's extra cells are kept.
+ */
+function richTable(rows: string[], cell: (raw: string) => string): string {
+  const cells = (line: string): string[] => {
+    let t = line.trim()
+    if (t.startsWith('|')) t = t.slice(1)
+    if (t.endsWith('|') && !t.endsWith('\\|')) t = t.slice(0, -1)
+    return t.split(/(?<!\\)\|/).map(c => c.trim().replace(/\\\|/g, '|'))
+  }
+  const align = cells(rows[1]).map(c => (c.startsWith(':') ? (c.endsWith(':') ? 'center' : 'left') : c.endsWith(':') ? 'right' : ''))
+  const row = (line: string, tag: string) =>
+    '<tr>' + cells(line).map((c, k) => `<${tag}${align[k] ? ` align="${align[k]}"` : ''}>${cell(c)}</${tag}>`).join('') + '</tr>'
+  return '<table>' + [row(rows[0], 'th'), ...rows.slice(2).map(l => row(l, 'td'))].join('') + '</table>'
 }
 
 // ── voice-reply caption combining (owner order tg 10360, 2026-08-19) ─────────

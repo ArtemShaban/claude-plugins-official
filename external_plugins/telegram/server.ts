@@ -60,7 +60,7 @@ import {
   writeContextBufferFile,
   type BufferEntry,
 } from './group-buffer'
-import { sendWithAutoFormat, buildVoiceCaption, escapeRichMarkdown, hasMarkdownTable, RICH_MESSAGE_MAX } from './telegram-format'
+import { sendWithAutoFormat, buildVoiceCaption, hasMarkdownTable, markdownToTelegramHtml, RICH_MESSAGE_MAX } from './telegram-format'
 import { appendArchive, archiveRoot, inboundTopicName, isTopicServiceMessage, learnTopicName, messageContextMeta, senderDisplayMeta, viaBotMeta } from './tg-archive'
 import { createSecretary, directResultText, loadSecretaryState, previewResultText, secretaryRoot, type SecretaryApi } from './secretary'
 import { isWatched as isTopicWatched, topicWatch, wakeLine as topicWakeLine } from './topic-watch'
@@ -1397,12 +1397,13 @@ mcp.setRequestHandler(CallToolRequestSchema, async req => {
           // markdown table goes as ONE Telegram rich message (Bot API 10.1) — a native table, never split. It carries
           // what a one-chunk reply would: thread, reply_to, the last-message markup. Refused or failed → one degrade
           // line and today's chunk path below (a formatting path must never drop a reply).
-          // Review r1 R1: rich markdown parses raw HTML (buttons, media) and `![](url)`; the text may quote untrusted
-          // content, so it goes escaped outside code (escapeRichMarkdown). The archive keeps the agent's original text.
+          // The payload is OUR html (architect sam-data dev/analysis/2026-12-09-tg-tables-architect.md): the text may
+          // quote untrusted content, and our converter escapes every character of it, so it can never become a tag,
+          // button or media. The archive keeps the agent's original text.
           let richSent = false
-          const richMd = format === 'auto' && hasMarkdownTable(text) ? escapeRichMarkdown(text) : undefined
-          if (richMd != null && richMd.length <= RICH_MESSAGE_MAX) {
-            const rich = { markdown: richMd }
+          const richHtml = format === 'auto' && hasMarkdownTable(text) ? markdownToTelegramHtml(text, { rich: true }) : undefined
+          if (richHtml != null && richHtml.length <= RICH_MESSAGE_MAX) {
+            const rich = { html: richHtml }
             rememberRichOriginal(rich, text)
             try {
               const sent = await bot.api.sendRichMessage(chat_id, rich, {
