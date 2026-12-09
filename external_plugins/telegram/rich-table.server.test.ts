@@ -293,6 +293,15 @@ describe('AC-3 fallback: the reply is never lost', () => {
     expect(r.sent.some(s => s.method === 'sendRichMessage')).toBe(false)
     expect(r.sent.every(s => s.method === 'sendMessage')).toBe(true)
   })
+
+  test('the cap is on the html: a text under 32 768 whose html is over it → today\'s path, no rich attempt', async () => {
+    const text = SAMPLE_A + '\n\n' + '&'.repeat(7000) // each & is &amp; in the html
+    expect(text.length).toBeLessThan(32768)
+    expect(markdownToTelegramHtml(text, { rich: true }).length).toBeGreaterThan(32768)
+    const r = await reply({ text })
+    expect(r.sent.some(s => s.method === 'sendRichMessage')).toBe(false)
+    expect(r.sent.every(s => s.method === 'sendMessage')).toBe(true)
+  })
 })
 
 describe('AC-4 reply_to, thread and buttons ride on the rich message', () => {
