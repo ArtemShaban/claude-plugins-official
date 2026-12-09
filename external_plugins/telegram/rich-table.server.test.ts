@@ -302,6 +302,31 @@ describe('AC-3 fallback: the reply is never lost', () => {
     expect(r.sent.some(s => s.method === 'sendRichMessage')).toBe(false)
     expect(r.sent.every(s => s.method === 'sendMessage')).toBe(true)
   })
+
+  test('a throw of the rich conversion itself takes the same fallback: the conversion runs inside the rich try', () => {
+    // Review 2 F1 (sam-data dev/analysis/2026-12-09-tg-tables-review2.md): a source pin in the style of yes-no.test.ts
+    // «server.ts call sites». What that catch does — exactly one degrade line, isError false, the reply by the chunk
+    // path (sendMessage) — the two tests above prove live; this pins that the conversion sits inside the same try.
+    const src = readFileSync(join(import.meta.dir, 'server.ts'), 'utf8')
+    const start = src.indexOf('let richSent = false')
+    const end = src.indexOf('if (!richSent) try {', start)
+    expect(start).toBeGreaterThanOrEqual(0)
+    expect(end).toBeGreaterThan(start)
+    const b = src.slice(start, end)
+    const tryAt = b.indexOf('try {')
+    const convertAt = b.indexOf('markdownToTelegramHtml(text, { rich: true })')
+    const sendAt = b.indexOf('bot.api.sendRichMessage(')
+    const catchAt = b.indexOf('} catch (err) {')
+    const degradeAt = b.indexOf('rich table send failed (')
+    expect(tryAt).toBeGreaterThanOrEqual(0)
+    expect(convertAt).toBeGreaterThan(tryAt)
+    expect(sendAt).toBeGreaterThan(convertAt)
+    expect(catchAt).toBeGreaterThan(sendAt)
+    expect(degradeAt).toBeGreaterThan(catchAt)
+    expect(b.split('try {').length - 1).toBe(1) // one try covers the conversion and the send
+    expect(b.split('markdownToTelegramHtml(').length - 1).toBe(1) // no second conversion outside it
+    expect(b.split('rich table send failed').length - 1).toBe(1) // exactly one degrade line
+  })
 })
 
 describe('AC-4 reply_to, thread and buttons ride on the rich message', () => {

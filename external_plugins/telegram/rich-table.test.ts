@@ -152,6 +152,28 @@ describe('AC-VIS: what the person sees stays what the agent wrote', () => {
   })
 })
 
+describe('placeholder sentinels U+E000/U+E001 in the agent text are plain text in rich mode (review 2 F2)', () => {
+  // Review 2 F2 (sam-data dev/analysis/2026-12-09-tg-tables-review2.md): the converter's own placeholder characters,
+  // quoted into a reply, were read as placeholders. Inputs = the reviewer's adv2.ts and amp.ts.
+  const S = (n: number) => `${n}`
+  const T = '| a | b |\n|---|---|\n'
+  test('a missing index next to ![ cannot bring a raw ![ back (RF-5), in prose and in a cell', () => {
+    for (const s of ['x !' + S(999) + '[](https://e.x/f.zip)\n\n' + T + '| q | w |', T + '| !' + S(999) + '[](https://e.x/f.zip) | w |']) {
+      const h = rich(s)
+      expect(h).not.toContain('![')
+      expect(h).not.toMatch(/[]/)
+    }
+  })
+  test('tokens in later tables cannot nest earlier tables: 6 tables × 10 tokens per cell stay the size of the input', () => {
+    let src = '| a |\n|---|\n| x |'
+    for (let k = 1; k < 6; k++) src += '\n\n| a |\n|---|\n| ' + S(k - 1).repeat(10) + ' |'
+    expect(src.length).toBe(257)
+    const h = rich(src)
+    expect(h.length).toBeLessThan(4 * src.length) // was 6 530 828 chars
+    expect(h.split('<table>').length - 1).toBe(6)
+  })
+})
+
 describe('AC-SHAPE: the samples and the probe', () => {
   test('sample A → one <table>: 3 <th> (IDR, USD right), 3 rows of <td> (numbers right), nothing else', () => {
     const r = (a: string, b: string, c: string, t: string) =>
