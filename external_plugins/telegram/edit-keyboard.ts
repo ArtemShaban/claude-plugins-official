@@ -12,10 +12,16 @@
 // press swap to the answered keyboard, a checklist toggle, the permission outcome edit (no buttons) and the edit
 // itself all keep the memory current with no code at their call sites. Business (secretary) messages are skipped:
 // their chat ids are the owner's personal chats, not the bot's, and edit_message never edits them.
+// Only the reply tool's own keyboards are remembered (review F1): every button's callback_data must be a yes_no /
+// done_button / answered-mark value (yes-no.ts parseYesNoData) or a checklist item (checklist.ts parseCallbackData).
+// Any other inline keyboard — today the permission request's See more / Allow / Deny — is not remembered, so an
+// edit of such a message is exactly as before this feature (the buttons are dropped).
 // The feeder never throws: a failure inside it is one stderr line, the call's result is returned unchanged.
 
 import type { Transformer } from 'grammy'
 import type { InlineKeyboardButton } from 'grammy/types'
+import { parseCallbackData } from './checklist'
+import { parseYesNoData } from './yes-no'
 
 export type InlineKeyboard = InlineKeyboardButton[][]
 
@@ -41,6 +47,15 @@ export function inlineKeyboardOf(m: unknown): InlineKeyboard | undefined {
   return Array.isArray(kb) ? (kb as InlineKeyboard) : undefined
 }
 
+/** True when every button is one the reply tool itself attaches (yes_no, done_button, answered mark, checklist). */
+export function isOwnKeyboard(kb: InlineKeyboard): boolean {
+  const buttons = kb.flat()
+  return buttons.length > 0 && buttons.every(b => {
+    const data = (b as { callback_data?: unknown }).callback_data
+    return typeof data === 'string' && (parseYesNoData(data) != null || parseCallbackData(data) != null)
+  })
+}
+
 export function createKeyboardMemory(deps: { log: (line: string) => void; max?: number }) {
   const max = deps.max ?? KEYBOARD_MEMORY_MAX
   const mem = new Map<string, InlineKeyboard>()
@@ -54,7 +69,7 @@ export function createKeyboardMemory(deps: { log: (line: string) => void; max?: 
     const key = keyboardKey(m.chat.id, m.message_id)
     const kb = inlineKeyboardOf(m)
     mem.delete(key) // re-insert to move to the end (poor man's LRU)
-    if (kb == null) return
+    if (kb == null || !isOwnKeyboard(kb)) return
     mem.set(key, kb)
     if (mem.size > max) {
       const oldest = mem.keys().next().value

@@ -68,3 +68,26 @@ describe('editSuffix', () => {
     expect(editSuffix(true, true)).toBe(SUFFIX_NOT_KEPT)
   })
 })
+
+describe('only the reply tool\'s own keyboards are remembered (review F1)', () => {
+  const PERM = [[{ text: 'See more', callback_data: 'perm:more:abcde' }, { text: '✅ Allow', callback_data: 'perm:allow:abcde' }, { text: '❌ Deny', callback_data: 'perm:deny:abcde' }]]
+  test('yes_no, done, answered mark and checklist are stored; permission, mixed, url-only and empty keyboards are not (and delete an old entry)', async () => {
+    const m = createKeyboardMemory({ log: () => {} })
+    const own = [
+      [[{ text: 'Да', callback_data: 'yn:y' }, { text: 'Нет', callback_data: 'yn:n' }]],
+      KB,
+      [[{ text: '✅ Готово', callback_data: 'yn:x' }]],
+      [[{ text: '☐ a', callback_data: 'chk:0' }], [{ text: '☑ b', callback_data: 'chk:1' }]],
+    ]
+    for (const [i, kb] of own.entries()) {
+      await run(m.transformer, 'sendMessage', msg(10 + i, kb))
+      expect(m.get('111', 10 + i)).toEqual(kb)
+    }
+    const foreign = [PERM, [[{ text: 'Да', callback_data: 'yn:y' }, { text: '✅ Allow', callback_data: 'perm:allow:abcde' }]], [[{ text: 'site', url: 'https://example.com' }]], []]
+    for (const kb of foreign) {
+      await run(m.transformer, 'sendMessage', msg(20, KB))
+      await run(m.transformer, 'editMessageText', msg(20, kb))
+      expect(m.get('111', 20)).toBeUndefined()
+    }
+  })
+})
