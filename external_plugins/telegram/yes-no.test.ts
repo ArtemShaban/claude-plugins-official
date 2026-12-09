@@ -371,7 +371,10 @@ describe('server.ts call sites', () => {
     expect(b).toContain('if (yesNoHandled) return')
   })
   test('AC-1: the keyboard goes on the last chunk only, and only when the switch is on', () => {
-    expect(SRC).toContain('...(yesNoOn && i === chunks.length - 1 ? { reply_markup: { inline_keyboard: yesNoKeyboard(uiLangOf(homedir())) } } : {}),')
+    // tables spec 2026-12-09: the last-message markup is built once (lastMarkup) and rides only on the last chunk
+    // (or on the one rich message — rich-table.server.test.ts AC-4).
+    expect(SRC).toContain('...(yesNoOn ? { reply_markup: { inline_keyboard: yesNoKeyboard(uiLangOf(homedir())) } } : {}),')
+    expect(SRC).toContain('...(i === chunks.length - 1 ? lastMarkup : {}),')
     expect(SRC).toContain('const yesNoHere = yesNo && buttonsCountIn(chat_id)')
     expect(SRC).toContain('const yesNoOn = yesNoHere && yesNoButtonsOn(homedir(), undefined, { warn: safeStderr })')
   })
@@ -567,7 +570,8 @@ describe('done_button: server.ts call sites (AC-06)', () => {
   test('same switch as «Да / Нет»; the keyboard goes on the last chunk only', () => {
     expect(SRC).toContain('const doneHere = doneLabel != null && buttonsCountIn(chat_id)')
     expect(SRC).toContain('const doneOn = doneHere && yesNoButtonsOn(homedir(), undefined, { warn: safeStderr })')
-    expect(SRC).toContain('...(doneOn && i === chunks.length - 1 ? { reply_markup: { inline_keyboard: doneKeyboard(doneLabel as string) } } : {}),')
+    expect(SRC).toContain('...(doneOn ? { reply_markup: { inline_keyboard: doneKeyboard(doneLabel as string) } } : {}),')
+    expect(SRC).toContain('...(i === chunks.length - 1 ? lastMarkup : {}),')
   })
   test('the result names the switch state; result still starts with "sent"', () => {
     expect(SRC).toContain("const doneNote = doneLabel != null ? (doneOn ? SUFFIX_DONE_ON : !doneHere ? SUFFIX_DONE_NOT_HERE : SUFFIX_DONE_OFF) : ''")

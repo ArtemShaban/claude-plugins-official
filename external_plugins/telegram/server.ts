@@ -60,7 +60,7 @@ import {
   writeContextBufferFile,
   type BufferEntry,
 } from './group-buffer'
-import { sendWithAutoFormat, buildVoiceCaption } from './telegram-format'
+import { sendWithAutoFormat, buildVoiceCaption, hasMarkdownTable, RICH_MESSAGE_MAX } from './telegram-format'
 import { appendArchive, archiveRoot, inboundTopicName, isTopicServiceMessage, learnTopicName, messageContextMeta, senderDisplayMeta, viaBotMeta } from './tg-archive'
 import { createSecretary, directResultText, loadSecretaryState, previewResultText, secretaryRoot, type SecretaryApi } from './secretary'
 import { isWatched as isTopicWatched, topicWatch, wakeLine as topicWakeLine } from './topic-watch'
@@ -1118,7 +1118,7 @@ mcp.setRequestHandler(ListToolsRequestSchema, async () => ({
           format: {
             type: 'string',
             enum: ['auto', 'text', 'markdownv2'],
-            description: "Rendering mode. Default 'auto': common markdown in the text (**bold**, *italic*, `code`, ```blocks```, [links](url), - lists, # headers) is automatically converted to Telegram formatting, with a guaranteed plain-text fallback if anything fails to parse — no manual escaping needed. 'text' forces fully literal plain output (no conversion at all). 'markdownv2' is a legacy mode: Telegram MarkdownV2 formatting where the caller must hand-escape every reserved character themselves.",
+            description: "Rendering mode. Default 'auto': common markdown in the text (**bold**, *italic*, `code`, ```blocks```, [links](url), - lists, # headers) is automatically converted to Telegram formatting, with a guaranteed plain-text fallback if anything fails to parse — no manual escaping needed. In 'auto', a text with a markdown table (a | header | row, then a |---| row) goes as one rich message and shows as a native Telegram table. 'text' forces fully literal plain output (no conversion at all). 'markdownv2' is a legacy mode: Telegram MarkdownV2 formatting where the caller must hand-escape every reserved character themselves.",
           },
           voice: {
             type: 'boolean',
@@ -1386,7 +1386,34 @@ mcp.setRequestHandler(CallToolRequestSchema, async req => {
             () => settingOn(QUEUE_KEYBOARD_SWITCH, homedir(), undefined, 'no queue keyboard, message sent without it', { strict: true, warn: safeStderr }),
           )
 
-          try {
+          // The markup of the LAST message of this reply (at most one of the three; queueKb is null when either button is on).
+          const lastMarkup = {
+            ...(yesNoOn ? { reply_markup: { inline_keyboard: yesNoKeyboard(uiLangOf(homedir())) } } : {}),
+            ...(doneOn ? { reply_markup: { inline_keyboard: doneKeyboard(doneLabel as string) } } : {}),
+            ...(queueKb ? { reply_markup: queueKb } : {}),
+          }
+
+          // Tables (spec sam-data dev/analysis/2026-12-09-tg-tables-spec.md §2; owner tg 56986 item 5): a text with a
+          // markdown table goes as ONE Telegram rich message (Bot API 10.1) — a native table, never split. It carries
+          // what a one-chunk reply would: thread, reply_to, the last-message markup. Refused or failed → one degrade
+          // line and today's chunk path below (a formatting path must never drop a reply).
+          let richSent = false
+          if (format === 'auto' && text.length <= RICH_MESSAGE_MAX && hasMarkdownTable(text)) {
+            try {
+              const sent = await bot.api.sendRichMessage(chat_id, { markdown: text }, {
+                ...threadOpt,
+                ...(reply_to != null && replyMode !== 'off' ? { reply_parameters: { message_id: reply_to } } : {}),
+                ...lastMarkup,
+              })
+              sentIds.push(sent.message_id)
+              richSent = true
+            } catch (err) {
+              const why = (err instanceof Error ? err.message : String(err)).replace(/\s+/g, ' ').slice(0, 200)
+              safeStderr(`telegram channel: rich table send failed (${why}), sending the reply by the chunked text path\n`)
+            }
+          }
+
+          if (!richSent) try {
             for (let i = 0; i < chunks.length; i++) {
               const shouldReplyTo =
                 reply_to != null &&
@@ -1395,9 +1422,7 @@ mcp.setRequestHandler(CallToolRequestSchema, async req => {
               const sendOpts = {
                 ...threadOpt,
                 ...(shouldReplyTo ? { reply_parameters: { message_id: reply_to } } : {}),
-                ...(yesNoOn && i === chunks.length - 1 ? { reply_markup: { inline_keyboard: yesNoKeyboard(uiLangOf(homedir())) } } : {}),
-                ...(doneOn && i === chunks.length - 1 ? { reply_markup: { inline_keyboard: doneKeyboard(doneLabel as string) } } : {}),
-                ...(queueKb && i === chunks.length - 1 ? { reply_markup: queueKb } : {}),
+                ...(i === chunks.length - 1 ? lastMarkup : {}),
               }
               const sent =
                 format === 'auto'

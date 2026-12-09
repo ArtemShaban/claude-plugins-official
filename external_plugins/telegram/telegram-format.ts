@@ -63,19 +63,10 @@ function extractTables(lines: string[], store: (html: string) => string): string
   const out: string[] = []
   let i = 0
   while (i < lines.length) {
-    if (
-      looksLikeTableRow(lines[i]) &&
-      i + 1 < lines.length &&
-      isTableSeparatorRow(lines[i + 1])
-    ) {
-      const block: string[] = [lines[i], lines[i + 1]]
-      let j = i + 2
-      while (j < lines.length && looksLikeTableRow(lines[j])) {
-        block.push(lines[j])
-        j++
-      }
-      out.push(store(`<pre>${escapeHtml(block.join('\n'))}</pre>`))
-      i = j
+    const end = tableEndAt(lines, i)
+    if (end > 0) {
+      out.push(store(`<pre>${escapeHtml(lines.slice(i, end).join('\n'))}</pre>`))
+      i = end
       continue
     }
     out.push(lines[i])
@@ -83,6 +74,34 @@ function extractTables(lines: string[], store: (html: string) => string): string
   }
   return out
 }
+
+/**
+ * THE table rule (one place): a GFM table starts at line i when that line is a '|' row and the next one is a
+ * `---|---` separator row; it runs on over the following '|' rows. Returns the index just past the table, or -1.
+ */
+function tableEndAt(lines: string[], i: number): number {
+  if (!(looksLikeTableRow(lines[i]) && i + 1 < lines.length && isTableSeparatorRow(lines[i + 1]))) return -1
+  let j = i + 2
+  while (j < lines.length && looksLikeTableRow(lines[j])) j++
+  return j
+}
+
+/** Fenced code blocks — the same pattern markdownToTelegramHtml protects first. */
+const FENCE_RE = /```([^\n`]*)\n?([\s\S]*?)```/g
+
+/**
+ * Does this text hold a GFM table outside fenced code — exactly what the `<pre>` wrap above would catch?
+ * The reply tool sends such a text as one Telegram rich message (Bot API 10.1, a native table);
+ * spec sam-data dev/analysis/2026-12-09-tg-tables-spec.md §2.
+ */
+export function hasMarkdownTable(text: string): boolean {
+  const lines = text.replace(FENCE_RE, '').split('\n')
+  for (let i = 0; i < lines.length; i++) if (tableEndAt(lines, i) > 0) return true
+  return false
+}
+
+/** Telegram's cap on one rich message (Bot API `sendRichMessage`): 32 768 characters. */
+export const RICH_MESSAGE_MAX = 32768
 
 /**
  * Block-level transforms over ALREADY html-escaped text: blockquotes,
@@ -184,7 +203,7 @@ export function markdownToTelegramHtml(source: string): string {
 
   // 1. Fenced code blocks — protect content verbatim (only & < > escaped),
   //    rendered with a language class when a fence language is given.
-  text = text.replace(/```([^\n`]*)\n?([\s\S]*?)```/g, (_m, lang: string, code: string) => {
+  text = text.replace(FENCE_RE, (_m, lang: string, code: string) => {
     const trimmed = code.replace(/\n$/, '')
     const langAttr = lang.trim()
     const inner = langAttr

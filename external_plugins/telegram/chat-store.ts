@@ -79,14 +79,26 @@ function isMessage(r: unknown): r is Msg {
   return m != null && typeof m === 'object' && typeof m.message_id === 'number' && m.chat != null && typeof m.date === 'number'
 }
 
+/**
+ * A rich message (sendRichMessage, Bot API 10.1) comes back with `rich_message` blocks and no text, which labelOf
+ * calls «(unsupported message)». Its archive text is the markdown we sent (tables spec 2026-12-09 §2 item 5):
+ * the label of the send, or undefined for every other call.
+ */
+function richSendLabel(method: string, payload: unknown): { kind: string; text: string } | undefined {
+  if (method !== 'sendRichMessage') return undefined
+  const md = (payload as { rich_message?: { markdown?: unknown } } | null)?.rich_message?.markdown
+  return typeof md === 'string' ? { kind: 'text', text: md } : undefined
+}
+
 /** The out lines of one successful call (several for sendMediaGroup, none for a non-message result). */
 export function outLinesFor(method: string, payload: unknown, result: unknown, now: Date): { business: boolean; line: OutLine; chatType?: string }[] {
   if (!isOutMethod(method)) return []
   const business = (payload as { business_connection_id?: unknown } | null)?.business_connection_id != null
   const edit = method.startsWith('edit')
   const msgs = (Array.isArray(result) ? result : [result]).filter(isMessage)
+  const rich = richSendLabel(method, payload)
   return msgs.map(m => {
-    const label = labelOf(m)
+    const label = rich ?? labelOf(m)
     const secs = edit ? m.edit_date : m.date
     const line: OutLine = {
       ts: typeof secs === 'number' && secs > 0 ? new Date(secs * 1000).toISOString() : now.toISOString(),
@@ -212,7 +224,7 @@ export function unconfirmedLineFor(method: string, payload: unknown, start: Date
     : field === 'photo' ? { photo: [{}], caption }
     : field ? { [field]: {}, caption }
     : {}) as unknown as BusinessMessage
-  const label = labelOf(asMessage)
+  const label = richSendLabel(method, payload) ?? labelOf(asMessage)
   const business = p.business_connection_id != null
   return {
     business,
