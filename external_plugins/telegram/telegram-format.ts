@@ -219,7 +219,8 @@ export function markdownToTelegramHtml(source: string, opts: { rich?: boolean } 
     }))
   const noMedia = (escaped: string): string => (rich ? escaped.replace(/!\[/g, '&#33;[') : escaped)
 
-  let text = source
+  // Rich: our placeholder characters in the agent's own text are plain text, never read as placeholders (review 2 F2).
+  let text = rich ? source.replace(/[]/g, '�') : source
 
   // 1. Fenced code blocks — protect content verbatim (only & < > escaped),
   //    rendered with a language class when a fence language is given.

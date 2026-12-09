@@ -1400,12 +1400,13 @@ mcp.setRequestHandler(CallToolRequestSchema, async req => {
           // The payload is OUR html (architect sam-data dev/analysis/2026-12-09-tg-tables-architect.md): the text may
           // quote untrusted content, and our converter escapes every character of it, so it can never become a tag,
           // button or media. The archive keeps the agent's original text.
+          // The conversion runs inside the try too: a converter throw degrades like a refused send (review 2 F1).
           let richSent = false
-          const richHtml = format === 'auto' && hasMarkdownTable(text) ? markdownToTelegramHtml(text, { rich: true }) : undefined
-          if (richHtml != null && richHtml.length <= RICH_MESSAGE_MAX) {
-            const rich = { html: richHtml }
-            rememberRichOriginal(rich, text)
-            try {
+          if (format === 'auto' && hasMarkdownTable(text)) try {
+            const richHtml = markdownToTelegramHtml(text, { rich: true })
+            if (richHtml.length <= RICH_MESSAGE_MAX) {
+              const rich = { html: richHtml }
+              rememberRichOriginal(rich, text)
               const sent = await bot.api.sendRichMessage(chat_id, rich, {
                 ...threadOpt,
                 ...(reply_to != null && replyMode !== 'off' ? { reply_parameters: { message_id: reply_to } } : {}),
@@ -1413,10 +1414,10 @@ mcp.setRequestHandler(CallToolRequestSchema, async req => {
               })
               sentIds.push(sent.message_id)
               richSent = true
-            } catch (err) {
-              const why = (err instanceof Error ? err.message : String(err)).replace(/\s+/g, ' ').slice(0, 200)
-              safeStderr(`telegram channel: rich table send failed (${why}), sending the reply by the chunked text path\n`)
             }
+          } catch (err) {
+            const why = (err instanceof Error ? err.message : String(err)).replace(/\s+/g, ' ').slice(0, 200)
+            safeStderr(`telegram channel: rich table send failed (${why}), sending the reply by the chunked text path\n`)
           }
 
           if (!richSent) try {
