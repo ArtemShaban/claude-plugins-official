@@ -104,6 +104,7 @@ import { createTelegramDownloader, type DownloadJournal } from './tg-download'
 import { chooseAccess, detectLockMode, lockOwnerId, lockedAccessReader, ownerGate } from './access-lock'
 import { spawn } from 'child_process'
 import { createPollLiveness, createStartupLog, runStartupLoop } from './poll-liveness'
+import { createKeyboardMemory, editSuffix } from './edit-keyboard'
 import { logDropped, type ChatClass, type DropReason } from './dropped-log'
 
 const STATE_DIR = process.env.TELEGRAM_STATE_DIR ?? join(homedir(), '.claude', 'channels', 'telegram')
@@ -406,6 +407,10 @@ const { downloadTelegramFile } = createTelegramDownloader({ token: TOKEN })
 // watchdog reads — poll-liveness.ts. Only getUpdates is touched.
 const pollLiveness = createPollLiveness({ stateDir: STATE_DIR, log: safeStderr })
 bot.api.config.use(pollLiveness.transformer)
+// tg-edit-buttons (edit-keyboard.ts): each message's current inline keyboard, as Telegram returns it, so
+// edit_message can send it back — an edit without reply_markup removes the buttons. ctx.api inherits it.
+const keyboardMemory = createKeyboardMemory({ log: safeStderr })
+bot.api.config.use(keyboardMemory.transformer)
 
 // D-883 chat store (chat-store.ts; spec sam-data dev/analysis/2026-10-29-d883-store-timeline-door-spec.md).
 // The secretary store lives beside the archive; no sam-data folder → both off.
@@ -1166,7 +1171,7 @@ mcp.setRequestHandler(ListToolsRequestSchema, async () => ({
     },
     {
       name: 'edit_message',
-      description: 'Edit a message the bot previously sent. Useful for interim progress updates. Edits don\'t trigger push notifications — send a new reply when a long task completes so the user\'s device pings. In the owner\'s DM the queue buttons ride on the final text chunk of a plain reply when the switch read succeeded at send time; Telegram refuses to edit a message that carries them. Earlier chunks, and a final chunk sent without them, stay editable. If an edit is refused for this, send a new reply.',
+      description: 'Edit a message the bot previously sent. Useful for interim progress updates. Edits don\'t trigger push notifications — send a new reply when a long task completes so the user\'s device pings. In the owner\'s DM the queue buttons ride on the final text chunk of a plain reply when the switch read succeeded at send time; Telegram refuses to edit a message that carries them. Earlier chunks, and a final chunk sent without them, stay editable. If an edit is refused for this, send a new reply. Inline buttons (yes_no, done_button, checklist, the answered mark) stay on an edited message; if the message was sent with buttons and the result does not say they were kept, they are gone: send the button again in a new reply.',
       inputSchema: {
         type: 'object',
         properties: {
@@ -1510,6 +1515,10 @@ mcp.setRequestHandler(CallToolRequestSchema, async req => {
         const editParseMode = editFormat === 'markdownv2' ? 'MarkdownV2' as const : undefined
         const editChatId = args.chat_id as string
         const editMessageId = Number(args.message_id)
+        // tg-edit-buttons: the message's current inline keyboard rides on EVERY editMessageText call below (the
+        // formatted attempt, its plain fallback, text / markdownv2); none remembered → the call is as before.
+        const keptKeyboard = keyboardMemory.get(editChatId, editMessageId)
+        const markup = keptKeyboard ? { reply_markup: { inline_keyboard: keptKeyboard } } : {}
         const edited =
           editFormat === 'auto'
             ? await sendWithAutoFormat(
@@ -1518,7 +1527,7 @@ mcp.setRequestHandler(CallToolRequestSchema, async req => {
                     editChatId,
                     editMessageId,
                     text,
-                    parseMode ? { parse_mode: parseMode } : undefined,
+                    parseMode || keptKeyboard ? { ...(parseMode ? { parse_mode: parseMode } : {}), ...markup } : undefined,
                   ),
                 args.text as string,
               )
@@ -1526,10 +1535,10 @@ mcp.setRequestHandler(CallToolRequestSchema, async req => {
                 editChatId,
                 editMessageId,
                 args.text as string,
-                ...(editParseMode ? [{ parse_mode: editParseMode }] : []),
+                ...(editParseMode || keptKeyboard ? [{ ...(editParseMode ? { parse_mode: editParseMode } : {}), ...markup }] : []),
               )
         const id = typeof edited === 'object' ? edited.message_id : args.message_id
-        return { content: [{ type: 'text', text: `edited (id: ${id})` }] }
+        return { content: [{ type: 'text', text: `edited (id: ${id})${editSuffix(keptKeyboard != null, edited)}` }] }
       }
       default:
         return {
