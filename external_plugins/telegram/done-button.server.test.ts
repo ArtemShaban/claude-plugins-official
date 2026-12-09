@@ -210,11 +210,12 @@ const fake =async (url: any, init?: any) => {
     result = { message_id: Number(payload.message_id), date: 1, edit_date: 2, chat: { id: Number(payload.chat_id), type: 'private' }, text: payload.text, ...(existsSync(EDIT_DROP_KB) ? {} : inline(payload)) }
   }
   else if (method.startsWith('send')) {
-    appendFileSync(LOG, JSON.stringify({ method, text: payload.text, reply_markup: payload.reply_markup ?? null, parse_mode: payload.parse_mode ?? null, reply_parameters: payload.reply_parameters ?? null }) + '\\n')
+    const id = next++ // tg-edit-buttons fix1: chat_id + message_id logged, so a test can find one recipient's message
+    appendFileSync(LOG, JSON.stringify({ method, text: payload.text, reply_markup: payload.reply_markup ?? null, parse_mode: payload.parse_mode ?? null, reply_parameters: payload.reply_parameters ?? null, chat_id: payload.chat_id ?? null, message_id: id }) + '\\n')
     // r1 f8: the switch is turned off while this reply is in flight (after its first chunk went out).
     try { if (existsSync(FLIP)) { const d = JSON.parse(readFileSync(DEFAULTS, 'utf8')); d.defaults['queue-keyboard'].value = false; writeFileSync(DEFAULTS, JSON.stringify(d)); unlinkSync(FLIP) } } catch {}
     // tg-edit-buttons AC-8: Telegram's Message carries an INLINE keyboard (Message.reply_markup), never a reply keyboard.
-    result = { message_id: next++, date: 1, chat: { id: Number(payload.chat_id), type: 'private' }, text: payload.text, ...inline(payload) }
+    result = { message_id: id, date: 1, chat: { id: Number(payload.chat_id), type: 'private' }, text: payload.text, ...inline(payload) }
   }
   return new Response(JSON.stringify({ ok: true, result }), { headers: { 'content-type': 'application/json' } })
 }
@@ -802,5 +803,26 @@ describe('edit_message keeps the inline buttons (tg-edit-buttons)', () => {
     const e2 = await edit({ message_id: String(id), text: 'Сделай ещё иначе' })
     expect(e2.edits[0].reply_markup).toBeNull()
     expect(e2.text).toBe(`edited (id: ${id})`)
+  })
+
+  // Review F1 (dev/analysis/2026-12-09-tg-edit-buttons-review.md): only the reply tool's own keyboards are kept.
+  // The permission request's See more / Allow / Deny keyboard is never re-sent under agent-written text.
+  test('F1 permission request (Allow/Deny) → edit_message on the owner-DM message → no reply_markup, the result exactly «edited (id: N)»', async () => {
+    clean()
+    const before = sends().length
+    child!.stdin!.write(JSON.stringify({ jsonrpc: '2.0', method: 'notifications/claude/channel/permission_request', params: { request_id: 'abcde', tool_name: 'Bash', description: 'd', input_preview: 'i' } }) + '\n')
+    child!.stdin!.flush?.()
+    let perm: any
+    const until = Date.now() + 10000
+    while (!(perm = sends().slice(before).find(s => s.text === '🔐 Permission: Bash' && String(s.chat_id) === String(OWNER)))) {
+      if (Date.now() > until) throw new Error(`no permission send; stderr: ${stderr.slice(-1000)}`)
+      await new Promise(r => setTimeout(r, 25))
+    }
+    expect(JSON.stringify(perm.reply_markup)).toContain('perm:allow:abcde')
+    const e = await edit({ message_id: String(perm.message_id), text: '🔐 Permission: Read' })
+    expect(e.isError, e.text).toBe(false)
+    expect(e.edits.length).toBe(1)
+    expect(e.edits[0].reply_markup).toBeNull()
+    expect(e.text).toBe(`edited (id: ${perm.message_id})`)
   })
 })
