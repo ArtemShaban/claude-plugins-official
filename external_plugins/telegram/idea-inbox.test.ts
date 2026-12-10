@@ -681,6 +681,16 @@ describe('voiceSendOpts', () => {
       reply_parameters: { message_id: 99 },
     })
   })
+  test('D-1286 silent: true => disable_notification: true; absent / false => no such key', () => {
+    expect(voiceSendOpts(WORK_THREAD, 99, true)).toEqual({
+      message_thread_id: WORK_THREAD,
+      reply_parameters: { message_id: 99 },
+      disable_notification: true,
+    })
+    expect(voiceSendOpts(undefined, undefined, true)).toEqual({ disable_notification: true })
+    expect('disable_notification' in voiceSendOpts(WORK_THREAD, 99)).toBe(false)
+    expect('disable_notification' in voiceSendOpts(WORK_THREAD, 99, false)).toBe(false)
+  })
 })
 
 // ── sendVoiceReply orchestrator (failure-safe voice bubble) [REAL seam] ───────
