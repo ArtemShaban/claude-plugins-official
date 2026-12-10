@@ -668,14 +668,17 @@ export async function sendVoiceReply(
  * Build the grammY sendVoice options (forum thread + optional quote-reply). Pure
  * so the payload shape is unit-testable without a bot. Mirrors the reply/file
  * opts: carry message_thread_id so the bubble lands in the right topic, and
- * reply_parameters when threading under an earlier message.
+ * reply_parameters when threading under an earlier message. silent (D-1286) adds
+ * disable_notification: true; absent / false → no such key.
  */
 export function voiceSendOpts(
   message_thread_id: number | undefined,
   reply_to: number | null | undefined,
+  silent = false,
 ): Record<string, unknown> {
   return {
     ...(message_thread_id != null ? { message_thread_id } : {}),
     ...(reply_to != null ? { reply_parameters: { message_id: reply_to } } : {}),
+    ...(silent ? { disable_notification: true } : {}),
   }
 }

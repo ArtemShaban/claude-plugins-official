@@ -1137,6 +1137,10 @@ mcp.setRequestHandler(ListToolsRequestSchema, async () => ({
             type: 'string',
             description: "Optional. The label of ONE button under a message that gives the person a command or a task for their own hands and waits only for «done» — «Готово», or one fitting the task («Вошёл», «Оплатил»), in their language; one line, at most 32 characters. Only the owner or a co-owner may press, in their own DM or a group of the access list that lets them in (elsewhere the text goes plain and the result says a press would not count in this chat); the press arrives as the presser's reaction event with reaction_added ✅ and via=\"button\" and means only «done» — never «да» or consent. Afterwards the button reads «✅ <label>». Same switch as yes_no (`yes-no-buttons`); off → the text goes plain and the result says «button off, answer by text». Cannot be combined with yes_no, checklist, files, voice or as_owner_to.",
           },
+          silent: {
+            type: 'boolean',
+            description: "Optional (D-1286). Default: every message rings. true → every message this call sends (text, files, checklist, voice) arrives without a notification sound. Only when the person asked for it in their own message, and only for what they named (.claude/rules/telegram.md). Cannot be combined with as_owner_to.",
+          },
           as_owner_to: {
             type: 'string',
             description: "Secretary (skill telegram-secretary). A chat id from the owner's secretary list: instead of a normal reply, sends the exact `text` as a message IN HIS NAME to that chat (chat_id must be his DM). Two modes, set by his sam-data override `telegram-secretary-preview` (run `config-get telegram-secretary-preview` first; the skill says when you may call). Preview OFF (the default; absent, false or anything but true): the text goes out AT ONCE, byte-for-byte, into that chat — there is no preview and no undo; call this only after his «да» on this exact text or inside a grant that names this person. Preview ON (exactly true): nothing goes out now — a preview is shown to him and the plugin sends it only after his 👍 on the preview or his «да» reply to it, then tells him the result. Refused when the secretary is off, the chat is not listed, there is no verified Business connection, or combined with files/checklist/voice.",
@@ -1237,8 +1241,13 @@ mcp.setRequestHandler(CallToolRequestSchema, async req => {
         const parseMode = format === 'markdownv2' ? 'MarkdownV2' as const : undefined
         // R-OUT: in a forum, a message without message_thread_id lands in General
         // (or TOPIC_DELETED). Carry it on every send so replies land in the topic.
-        const threadOpt =
-          message_thread_id != null ? { message_thread_id } : {}
+        // D-1286: silent → every send of this call carries disable_notification (no sound); absent / false → no key.
+        // It rides on threadOpt (and voiceSendOpts), the options every send of the call already spreads.
+        const silent = args.silent === true
+        const threadOpt = {
+          ...(message_thread_id != null ? { message_thread_id } : {}),
+          ...(silent ? { disable_notification: true as const } : {}),
+        }
 
         assertAllowedChat(chat_id)
 
@@ -1257,6 +1266,8 @@ mcp.setRequestHandler(CallToolRequestSchema, async req => {
         // (preview OFF, the default — whether he said «да» is the agent's rule, as in WhatsApp).
         // The direct result must not start with `sent` (owner-log outgoing hook) — see secretary.ts.
         if (args.as_owner_to != null) {
+          // D-1286: a message in his name never takes silent — refused, nothing sent (no ignored flag, dev-rules §6).
+          if (silent) throw new Error('silent cannot be combined with as_owner_to — nothing sent')
           const r = await secretary.submit({
             chat_id,
             text,
@@ -1348,7 +1359,7 @@ mcp.setRequestHandler(CallToolRequestSchema, async req => {
               synthesize: out => runTtsCmd(TTS_CMD!, text, out, TTS_LANG),
               sendVoice: async ogg => {
                 const sendOpts = {
-                  ...voiceSendOpts(message_thread_id, reply_to),
+                  ...voiceSendOpts(message_thread_id, reply_to, silent),
                   caption: captionCandidate.text,
                   ...(captionCandidate.parseMode ? { parse_mode: captionCandidate.parseMode } : {}),
                 }
@@ -1482,7 +1493,7 @@ mcp.setRequestHandler(CallToolRequestSchema, async req => {
             const outcome = await sendVoiceReply(TTS_CMD != null, oggPath, {
               synthesize: out => runTtsCmd(TTS_CMD!, text, out, TTS_LANG),
               sendVoice: async ogg => {
-                await bot.api.sendVoice(chat_id, new InputFile(ogg), voiceSendOpts(message_thread_id, reply_to))
+                await bot.api.sendVoice(chat_id, new InputFile(ogg), voiceSendOpts(message_thread_id, reply_to, silent))
               },
               cleanup: ogg => { try { unlinkSync(ogg) } catch {} },
               logError: reason => safeStderr(`telegram channel: voice reply: ${reason}\n`),
