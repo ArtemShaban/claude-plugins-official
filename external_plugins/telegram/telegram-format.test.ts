@@ -59,6 +59,33 @@ describe('markdownToTelegramHtml — inline constructs', () => {
     )
   })
 
+  describe('parentheses in a link address (TG-LINK-PARENS)', () => {
+    const A = (url: string, label = 'x') => `<a href="${url}">${label}</a>`
+    for (const [name, src, want] of [
+      ['one pair mid-address', '[x](https://shop.com/Bag-(Black)-i.1.2)', A('https://shop.com/Bag-(Black)-i.1.2')],
+      ['a pair at the end', '[x](https://en.wikipedia.org/wiki/Foo_(bar))', A('https://en.wikipedia.org/wiki/Foo_(bar)')],
+      ['two pairs', '[x](https://a.com/(b)-(c)?d=1&e=2)', A('https://a.com/(b)-(c)?d=1&amp;e=2')],
+      ['nested pairs', '[x](https://a.com/b(c(d)e)f)', A('https://a.com/b(c(d)e)f')],
+      ['emphasis chars next to the pair', '[x](https://a.com/_b_(*c*)_d_)', A('https://a.com/_b_(*c*)_d_')],
+      ['the whole link in parentheses', '([x](https://a.com/b(c)))', `(${A('https://a.com/b(c)')})`],
+      ['two links on one line', '[x](https://a.com/(b)), [y](https://a.com/(c)).', `${A('https://a.com/(b)')}, ${A('https://a.com/(c)', 'y')}.`],
+    ] as const) {
+      test(`full address: ${name}`, () => expect(markdownToTelegramHtml(src)).toBe(want))
+    }
+    test('full address: a table cell of a rich message', () => {
+      expect(markdownToTelegramHtml('|a|\n|-|\n|[x](https://a.com/(b)-c)|', { rich: true })).toContain(A('https://a.com/(b)-c'))
+    })
+    for (const [name, src, want] of [
+      ['link inside parentheses', '([x](https://a.com))', `(${A('https://a.com')})`],
+      ['parentheses right after a link', '[x](https://a.com)(note)', `${A('https://a.com')}(note)`],
+      ['parentheses around and after', '(see [x](https://a.com) (new))', `(see ${A('https://a.com')} (new))`],
+      ['punctuation after a link', '[x](https://a.com), [y](https://b.com).', `${A('https://a.com')}, ${A('https://b.com', 'y')}.`],
+      ['an unclosed ( in the address', '[x](https://a.com/b(c)', A('https://a.com/b(c')],
+    ] as const) {
+      test(`unchanged: ${name}`, () => expect(markdownToTelegramHtml(src)).toBe(want))
+    }
+  })
+
   test('a URL containing underscores is not mangled by italic parsing', () => {
     expect(markdownToTelegramHtml('[docs](https://x.com/a_b_c)')).toBe(
       '<a href="https://x.com/a_b_c">docs</a>',
