@@ -182,7 +182,9 @@ function processInline(text: string): string {
   return out
 }
 
-const LINK_RE = /\[([^[\]]+)\]\(([^\s)]+)\)/g
+// The address may hold balanced (…) pairs, up to two deep: [x](https://a.com/b-(c)) keeps its whole address. One with
+// unbalanced parentheses falls to the second alternative: it ends at the first ')'.
+const LINK_RE = /\[([^[\]]+)\]\(((?:[^\s()]|\((?:[^\s()]|\([^\s()]*\))*\))+|[^\s)]+)\)/g
 
 /**
  * Convert GFM-ish markdown (as an assistant naturally writes it) into
