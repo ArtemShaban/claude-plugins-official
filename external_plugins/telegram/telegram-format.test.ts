@@ -66,6 +66,8 @@ describe('markdownToTelegramHtml — inline constructs', () => {
       ['a pair at the end', '[x](https://en.wikipedia.org/wiki/Foo_(bar))', A('https://en.wikipedia.org/wiki/Foo_(bar)')],
       ['two pairs', '[x](https://a.com/(b)-(c)?d=1&e=2)', A('https://a.com/(b)-(c)?d=1&amp;e=2')],
       ['nested pairs', '[x](https://a.com/b(c(d)e)f)', A('https://a.com/b(c(d)e)f')],
+      ['three levels', '[x](https://a.com/b(c(d(e)f)g)h)', A('https://a.com/b(c(d(e)f)g)h')],
+      ['escaped parentheses', '[x](https://a.com/b\\(c\\)d)', A('https://a.com/b(c)d')],
       ['emphasis chars next to the pair', '[x](https://a.com/_b_(*c*)_d_)', A('https://a.com/_b_(*c*)_d_')],
       ['the whole link in parentheses', '([x](https://a.com/b(c)))', `(${A('https://a.com/b(c)')})`],
       ['two links on one line', '[x](https://a.com/(b)), [y](https://a.com/(c)).', `${A('https://a.com/(b)')}, ${A('https://a.com/(c)', 'y')}.`],
@@ -80,6 +82,7 @@ describe('markdownToTelegramHtml — inline constructs', () => {
       ['parentheses right after a link', '[x](https://a.com)(note)', `${A('https://a.com')}(note)`],
       ['parentheses around and after', '(see [x](https://a.com) (new))', `(see ${A('https://a.com')} (new))`],
       ['punctuation after a link', '[x](https://a.com), [y](https://b.com).', `${A('https://a.com')}, ${A('https://b.com', 'y')}.`],
+      ['an unclosed ( does not swallow the next link', '([x](https://a.com/b(c)、[y](https://b.com))', `(${A('https://a.com/b(c')}、${A('https://b.com', 'y')})`],
       ['an unclosed ( in the address', '[x](https://a.com/b(c)', A('https://a.com/b(c')],
     ] as const) {
       test(`unchanged: ${name}`, () => expect(markdownToTelegramHtml(src)).toBe(want))

@@ -182,9 +182,12 @@ function processInline(text: string): string {
   return out
 }
 
-// The address may hold balanced (…) pairs, up to two deep: [x](https://a.com/b-(c)) keeps its whole address. One with
-// unbalanced parentheses falls to the second alternative: it ends at the first ')'.
-const LINK_RE = /\[([^[\]]+)\]\(((?:[^\s()]|\((?:[^\s()]|\([^\s()]*\))*\))+|[^\s)]+)\)/g
+// The address may hold balanced (…) pairs (five deep) and escaped \( \), but never runs into the next link's `](`.
+// One with unbalanced parentheses falls to the second alternative: it ends at the first ')'.
+const URL_CHAR = String.raw`\\[()]|(?!\]\(|\\[()])[^\s()]`
+let urlPart = URL_CHAR
+for (let depth = 0; depth < 5; depth++) urlPart = String.raw`${URL_CHAR}|\((?:${urlPart})*\)`
+const LINK_RE = new RegExp(String.raw`\[([^[\]]+)\]\(((?:${urlPart})+|[^\s)]+)\)`, 'g')
 
 /**
  * Convert GFM-ish markdown (as an assistant naturally writes it) into
@@ -216,7 +219,7 @@ export function markdownToTelegramHtml(source: string, opts: { rich?: boolean } 
   // label still gets its own (recursive) emphasis pass. Runs over already html-escaped text.
   const inline = (escaped: string): string =>
     processInline(escaped.replace(LINK_RE, (_m, label: string, url: string) => {
-      const safeUrl = url.replace(/"/g, '&quot;')
+      const safeUrl = url.replace(/\\([()])/g, '$1').replace(/"/g, '&quot;')
       return store(`<a href="${safeUrl}">${processInline(label)}</a>`)
     }))
   const noMedia = (escaped: string): string => (rich ? escaped.replace(/!\[/g, '&#33;[') : escaped)
