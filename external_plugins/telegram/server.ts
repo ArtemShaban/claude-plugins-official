@@ -61,6 +61,7 @@ import {
   type BufferEntry,
 } from './group-buffer'
 import { sendWithAutoFormat, buildVoiceCaption, hasMarkdownTable, markdownToTelegramHtml, RICH_MESSAGE_MAX } from './telegram-format'
+import { readRichMessage } from './rich-message'
 import { appendArchive, archiveRoot, inboundTopicName, isTopicServiceMessage, learnTopicName, messageContextMeta, safeAttr, senderDisplayMeta, viaBotMeta } from './tg-archive'
 import { createSecretary, directResultText, loadSecretaryState, previewResultText, secretaryRoot, type SecretaryApi } from './secretary'
 import { isWatched as isTopicWatched, topicWatch, wakeLine as topicWakeLine } from './topic-watch'
@@ -1840,6 +1841,14 @@ bot.on('message:text', async ctx => {
     forwarded: ctx.message.forward_origin != null,
   })
   await handleInbound(ctx, ctx.message.text, undefined)
+})
+
+// A Telegram rich message (Bot API 10.1; it has no `text`): read as plain text and handled exactly like a typed
+// text — gate, archive line (kind rich_message), wake, team archive-only, forward attributes (t4 13.12 msg 1535,
+// nataly 20.12 msg 6034 were dropped as no-handler). Registered before the catch-all `message` handler below.
+bot.on('message:rich_message', async ctx => {
+  const text = readRichMessage(ctx.message.rich_message)
+  await handleInbound(ctx, text || '(rich_message)', undefined, undefined, 'rich_message')
 })
 
 // Secretary inbound (spec §2 B): messages on a Business connection. The
