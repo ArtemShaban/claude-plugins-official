@@ -1029,6 +1029,8 @@ const mcp = new Server(
       '',
       'Messages from Telegram arrive as <channel source="telegram" chat_id="..." message_id="..." user="..." ts="...">. If the tag has an image_path attribute, Read that file — it is a photo the sender attached. If the tag has attachment_file_id, call download_attachment with that file_id to fetch the file, then Read the returned path. If the tag has a reply_to_message_id attribute, the sender used Telegram\'s reply feature on an earlier message — reply_to_text (and reply_to_quote, if present) shows what they replied to; treat it as the context for their message. Reply with the reply tool — pass chat_id back. Use reply_to (set to a message_id) only when replying to an earlier message; the latest message doesn\'t need a quote-reply, omit reply_to for normal responses.',
       '',
+      'A message whose tag has unsupported_kind="<kind>" (body "(<kind>)") is a Telegram message of that kind the plugin could not read; its content is not passed — tell the sender, in their language, that you could not read it and ask them to send it as text.',
+      '',
       'A <channel> block with meta event="reaction" is not a chat message — it means the sender changed their emoji reaction on an earlier message (message_id identifies which one). reaction_added / reaction_removed list the emoji they added/removed (space-separated). Use this for lightweight signals, e.g. a 👍 reaction on a message you sent asking for approval. Do not reply to a reaction unless it warrants one — often the right response is to act on the signal silently.',
       '',
       'reply accepts file paths (files: ["/abs/path.png"]) for attachments. Pass voice:true to also send a voice bubble (text-to-speech of the same text) in addition to the text reply — best-effort, the text always sends even if the voice fails. Use react to add emoji reactions, and edit_message for interim progress updates. Edits don\'t trigger push notifications — when a long task completes, send a new reply so the user\'s device pings.',
@@ -1848,7 +1850,9 @@ bot.on('message:text', async ctx => {
 // nataly 20.12 msg 6034 were dropped as no-handler). Registered before the catch-all `message` handler below.
 bot.on('message:rich_message', async ctx => {
   const text = readRichMessage(ctx.message.rich_message)
-  await handleInbound(ctx, text || '(rich_message)', undefined, undefined, 'rich_message')
+  // Nothing readable (a divider only, …) → the unreadable-kind notice of path B.
+  if (!text) return handleInbound(ctx, '(rich_message)', undefined, undefined, 'rich_message', false, 'rich_message')
+  await handleInbound(ctx, text, undefined, undefined, 'rich_message')
 })
 
 // Secretary inbound (spec §2 B): messages on a Business connection. The
@@ -2006,12 +2010,19 @@ bot.on('message:poll', async ctx => {
 // story, paid media, giveaway, checklist, a bare animation — in a TEAM group → one archive line, never a
 // wake. Registered after every message:* handler (grammY runs the first matching one only, so nothing is
 // archived twice; an animation also carries `document` and is archived by that handler). Payment and
-// service messages (joins, pins, topic events) are not member content and stay unarchived. Other chats:
-// unchanged (no handler for these kinds before; dropped).
+// service messages (joins, pins, topic events) are not member content and stay unarchived.
+// A private chat (spec 2026-12-20-tg-rich-message §2 B/C): the same kinds go through the gate like a text, as a
+// contentless notice `(<kind>)` with unsupported_kind — the agent asks the sender for text. Service events and
+// kinds Telegram adds later stay no-handler (dropped.log, loud to the admin); nothing unknown reaches the agent.
 const OTHER_CONTENT_KINDS = ['animation', 'dice', 'game', 'story', 'paid_media', 'giveaway', 'giveaway_winners', 'checklist'] as const
 bot.on('message', async ctx => {
   const chat = ctx.chat
-  if (chat.type !== 'group' && chat.type !== 'supergroup') return noteDropped(ctx, 'no-handler')
+  if (chat.type !== 'group' && chat.type !== 'supergroup') {
+    const m = ctx.message as unknown as Record<string, unknown>
+    const kind = chat.type === 'private' ? OTHER_CONTENT_KINDS.find(k => m[k] != null) : undefined
+    if (!kind) return noteDropped(ctx, 'no-handler')
+    return handleInbound(ctx, `(${kind})`, undefined, undefined, kind, false, kind)
+  }
   // Topic-name spec §2.4 (a): forum_topic_created / forum_topic_edited teach the topic's name (chats of
   // access.groups only), then stop — a service message stays unarchived and wakes nothing, as before.
   if (isTopicServiceMessage(ctx.message)) {
@@ -2303,6 +2314,9 @@ async function handleInbound(
   archiveKind?: string,
   // r1 f3: archive the line (when gate() allows it) and stop — the fallback for other message kinds.
   archiveOnly = false,
+  // A known content kind the plugin cannot read (spec 2026-12-20-tg-rich-message §2 B): the wake carries
+  // unsupported_kind="<kind>" and only the body `(<kind>)`; the kind's content is never passed.
+  unsupportedKind?: string,
 ): Promise<void> {
   const result = gate(ctx)
   if (result.action === 'unlisted') {
@@ -2647,6 +2661,7 @@ async function handleInbound(
       // The trigger of the telegram.md rule «woken in a team group → read the topic first».
       ...(teamWake ? { group_mode: 'team' } : {}),
       ...contextMeta,
+      ...(unsupportedKind ? { unsupported_kind: unsupportedKind } : {}),
       ...(attachment ? {
         attachment_kind: attachment.kind,
         attachment_file_id: attachment.file_id,

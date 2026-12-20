@@ -48,6 +48,7 @@ let dir: string
 let archive: string
 let stateDir: string
 let stderr = ''
+const notifications: any[] = []
 
 beforeAll(async () => {
   dir = mkdtempSync(join(tmpdir(), 'tg-dropped-log-e2e-'))
@@ -97,7 +98,14 @@ require('node-fetch').default = fake
   })
   await new Promise(r => setTimeout(r, 4000))
   child.kill()
-  stderr = await new Response(child.stderr).text()
+  const [out, err] = await Promise.all([new Response(child.stdout).text(), new Response(child.stderr).text()])
+  stderr = err
+  for (const line of out.split('\n')) {
+    try {
+      const m = JSON.parse(line)
+      if (m.method === 'notifications/claude/channel') notifications.push(m.params)
+    } catch {}
+  }
 }, 30000)
 
 afterAll(() => {
@@ -112,8 +120,20 @@ describe('D-1178 dropped.log', () => {
     const d = join(archive, String(OWNER))
     const inbound = readdirSync(d).filter(n => /^\d{4}-\d{2}\.jsonl$/.test(n))
     const stored = inbound.flatMap(n => readFileSync(join(d, n), 'utf8').trim().split('\n').map(l => JSON.parse(l)))
-    expect(stored.map(r => r.msg_id), stderr).toEqual([20])
+    expect(stored.map(r => r.msg_id), stderr).toEqual([20, 23])
     expect(lines().map(r => r.msg_id)).not.toContain(20)
+  })
+
+  // Spec 2026-12-20-tg-rich-message AC5: the owner's dice (a known kind the plugin cannot read) is archived as
+  // `(dice)` and wakes with unsupported_kind — no longer a no-handler line.
+  test('the owner\'s dice → archive line (dice), kind dice; NOT in dropped.log', () => {
+    const d = join(archive, String(OWNER))
+    const stored = readdirSync(d).filter(n => /^\d{4}-\d{2}\.jsonl$/.test(n))
+      .flatMap(n => readFileSync(join(d, n), 'utf8').trim().split('\n').map(l => JSON.parse(l)))
+    expect(stored.filter(r => r.msg_id === 23).map(r => ({ kind: r.kind, text: r.text })), stderr).toEqual([{ kind: 'dice', text: '(dice)' }])
+    expect(lines().map(r => r.msg_id)).not.toContain(23)
+    const wake = notifications.filter(n => n.meta?.message_id === '23')
+    expect(wake.map(n => ({ content: n.content, kind: n.meta.unsupported_kind }))).toEqual([{ content: '(dice)', kind: 'dice' }])
   })
 
   test('each unarchived message → exactly one line with chat_class, kind, reason', () => {
@@ -122,7 +142,6 @@ describe('D-1178 dropped.log', () => {
     expect(got).toEqual([
       { msg_id: 21, chat_class: 'other-private', kind: 'text', reason: 'gate-drop' },
       { msg_id: 22, chat_class: 'owner', kind: 'pinned_message', reason: 'no-handler' },
-      { msg_id: 23, chat_class: 'owner', kind: 'dice', reason: 'no-handler' },
       { msg_id: 24, chat_class: 'unconfigured-group', kind: 'new_chat_members', reason: 'no-handler' },
       { msg_id: 25, chat_class: 'other-private', kind: 'text', reason: 'gate-drop' },
     ])
@@ -132,7 +151,6 @@ describe('D-1178 dropped.log', () => {
     expect(lines().map(({ msg_id, chat_type }) => ({ msg_id, chat_type }))).toEqual([
       { msg_id: 21, chat_type: 'private' },
       { msg_id: 22, chat_type: 'private' },
-      { msg_id: 23, chat_type: 'private' },
       { msg_id: 24, chat_type: 'group' },
       { msg_id: 25, chat_type: 'private' },
     ])
