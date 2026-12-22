@@ -139,7 +139,7 @@ for an answer the script understands; it gets one hand-over at the end.
   that very message.
 - **State:** sam-data `state/onboarding/first-talk.json` (step, keys, message ids; no texts). To play it again on a test
   install: write `{"version":1,"step":"S1"}` there and reconnect the plugin. To switch it off everywhere: remove the data file.
-- **Log:** `first-talk.log` beside the other logs — time, step, event, ms, error class.
+- **Log:** `~/.local/state/sam/first-talk.log` — time, step, event, ms, error class.
 - **See all screens in seconds, no bot:** `bun first-talk.replay.ts <core>/.claude/skills/user-onboarding [en|ru|id] [--json]`.
 
 ## Photos

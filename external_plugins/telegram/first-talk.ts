@@ -10,7 +10,7 @@
  *
  * State: sam-data state/onboarding/first-talk.json — step, chosen keys, message ids; never his texts (they are in the
  * chat archive under those ids). A restart goes on from it. Test reset: write {"version":1,"step":"S1"} there.
- * Log: STATE_DIR/first-talk.log — time, step, event, ms, error class; no texts, names or places.
+ * Log: ~/.local/state/sam/first-talk.log (the folder the host's client-logs collects) — time, step, event, ms, error class; no texts, names or places.
  * Never throws into the channel: a broken data file or state = off + one log line, the agent leads as before.
  */
 import { existsSync, mkdirSync, readFileSync, readdirSync, renameSync, statSync, writeFileSync } from 'fs'
@@ -204,7 +204,6 @@ export type TalkPress = { data: string; fromId: string; chatId?: string; chatTyp
 
 export type FirstTalkDeps = {
   home: string
-  stateDir: string
   api: Api
   ownerId: () => string | undefined
   /** The one hand-over event of a script that ended with a button. */
@@ -226,13 +225,18 @@ const PRESSED = '✅ '
 
 export type FirstTalk = ReturnType<typeof createFirstTalk>
 
+export const logPathOf = (home: string): string => join(home, '.local/state/sam/first-talk.log')
+
 export function createFirstTalk(d: FirstTalkDeps) {
   const now = d.now ?? Date.now
   const statePath = statePathOf(d.home)
   const skillDir = join(d.coreDir ?? coreDirOf(d.home), SKILL_REL)
-  const write = createStateLineWriter({ file: join(d.stateDir, 'first-talk.log'), goesOn: 'the first talk continues', log: d.log })
-  const line = (step: string, event: string, ms?: number, err?: unknown) =>
+  const logPath = logPathOf(d.home)
+  const write = createStateLineWriter({ file: logPath, goesOn: 'the first talk continues', log: d.log })
+  const line = (step: string, event: string, ms?: number, err?: unknown) => {
+    try { mkdirSync(dirname(logPath), { recursive: true, mode: 0o700 }) } catch {} // the writer says it once
     write(`${new Date(now()).toISOString()} pid=${process.pid} step=${step || '-'} event=${event} ms=${ms ?? '-'} err=${err === undefined ? '-' : errorClassOf(err)}\n`)
+  }
 
   let data: TalkData
   let state: TalkState

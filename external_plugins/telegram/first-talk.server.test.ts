@@ -7,7 +7,7 @@
 import { afterAll, describe, expect, test } from 'bun:test'
 import { appendFileSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'fs'
 import { join } from 'path'
-import { DATA_NAME } from './first-talk'
+import { DATA_NAME, logPathOf } from './first-talk'
 import { OWNER, fakeInstall, until } from './first-talk.fake'
 
 const t = (s: string) => ({ en: s, ru: s, id: s })
@@ -112,7 +112,7 @@ require('node-fetch').default = fake
     calls: () => readFileSync(callsLog, 'utf8').split('\n').filter(Boolean).map(l => JSON.parse(l)),
     sent: () => readFileSync(callsLog, 'utf8').split('\n').filter(Boolean).map(l => JSON.parse(l)).filter(c => c.method === 'sendMessage' && !c.reply_markup?.remove_keyboard && existsSync(allowed)),
     wakes: () => out.filter(m => m.method === 'notifications/claude/channel').map(m => m.params),
-    log: () => readFileSync(join(at.stateDir, 'first-talk.log'), 'utf8'),
+    log: () => readFileSync(logPathOf(at.home), 'utf8'),
   }
 }
 
@@ -228,6 +228,6 @@ describe('an install that already talks (AC6)', () => {
     expect(s.wakes().some(w => Object.keys(w.meta).some(k => k.startsWith('first_talk')))).toBe(false)
     await new Promise(r => setTimeout(r, 1200))
     expect([...new Set(s.calls().map(c => c.method))].sort()).toEqual(['deleteWebhook', 'getMe']) // grammY's own start, no more
-    expect(existsSync(join(s.stateDir, 'first-talk.log'))).toBe(false)
+    expect(existsSync(logPathOf(s.home))).toBe(false)
   }, 15000)
 })

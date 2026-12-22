@@ -89,12 +89,12 @@ export function fakeInstall(skillFiles: Record<string, string | Uint8Array>, lan
   return { home, stateDir, data }
 }
 
-export function runTalk(at: { home: string; stateDir: string }, tg: ReturnType<typeof fakeTelegram>, over: Record<string, unknown> = {}) {
+export function runTalk(at: { home: string }, tg: ReturnType<typeof fakeTelegram>, over: Record<string, unknown> = {}) {
   const events: { content: string; meta: Record<string, string> }[] = []
   const toasts: (string | undefined)[] = []
   const errors: string[] = []
   const talk = createFirstTalk({
-    home: at.home, stateDir: at.stateDir, api: tg.api, ownerId: () => OWNER,
+    home: at.home, api: tg.api, ownerId: () => OWNER,
     notify: async (content, meta) => { events.push({ content, meta }) },
     log: l => { errors.push(l) },
     probeEveryMs: 10, probeSlowMs: 10, repeatAfterMs: 20, retryBaseMs: 1,

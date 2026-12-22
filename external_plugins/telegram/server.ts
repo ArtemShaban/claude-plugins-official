@@ -282,7 +282,6 @@ const bot = new Bot(TOKEN ?? 'no-token-yet', TOKEN ? {} : {
 // The first conversation of a new install (first-talk.ts). For everybody who already talks to this bot it is inactive.
 const firstTalk = createFirstTalk({
   home: homedir(),
-  stateDir: STATE_DIR,
   api: bot.api,
   ownerId: () => lockOwnerId(ACCESS_LOCK, readLockedAccess, OWNER_TG_ID),
   // Like the secretary's wake: no chat_id / message_id / user_id — it is the plugin's event, not his message.

@@ -6,7 +6,7 @@
 import { afterEach, describe, expect, test } from 'bun:test'
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'fs'
 import { join } from 'path'
-import { DATA_NAME, isNew, nameFrom, statePathOf, waitForToken } from './first-talk'
+import { DATA_NAME, isNew, logPathOf, nameFrom, statePathOf, waitForToken } from './first-talk'
 import { OWNER, fakeInstall, fakeTelegram, refusal, runTalk, until } from './first-talk.fake'
 
 const t = (s: string) => ({ en: s, ru: `ру ${s}`, id: `id ${s}` })
@@ -95,7 +95,7 @@ describe('who gets it (AC6)', () => {
     expect(w.tg.seen).toEqual([])
     expect(w.tg.calls).toEqual([])
     expect(existsSync(statePathOf(w.at.home)) ? readFileSync(statePathOf(w.at.home), 'utf8') : null).toBe(had)
-    expect(existsSync(join(w.at.stateDir, 'first-talk.log'))).toBe(false)
+    expect(existsSync(logPathOf(w.at.home))).toBe(false)
   })
   test('no data file → off without a word; a broken one → off with one line', () => {
     const none = setup({ before: at => rmSync(join(at.home, 'Workspace/ClaudeProjects/sam-core/.claude/skills/user-onboarding', DATA_NAME)) })
@@ -393,7 +393,7 @@ describe('what is kept', () => {
     const w = await greeted()
     await w.say('Аня')
     await w.say('Jl. Raya Ubud 5')
-    const kept = readFileSync(statePathOf(w.at.home), 'utf8') + readFileSync(join(w.at.stateDir, 'first-talk.log'), 'utf8')
+    const kept = readFileSync(statePathOf(w.at.home), 'utf8') + readFileSync(logPathOf(w.at.home), 'utf8')
     for (const s of ['Аня', 'Ubud', 'Maya']) expect(kept).not.toContain(s)
     expect(kept).toMatch(/step=S1 event=sent ms=\d+ err=-/)
   })
