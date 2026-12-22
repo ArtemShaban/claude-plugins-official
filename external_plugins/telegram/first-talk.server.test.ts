@@ -21,7 +21,7 @@ const DATA = {
     S4: { messages: [t('Where?')], typed: 'place', keyboard: 'under-the-field', rows: [['location', 'skip']], buttons: { location: { label: t('Send'), location: true }, skip: { label: t('Skip') } } },
     S6: { messages: [t('Pick.')], typed: 'task', rows: [['rent']], buttons: { rent: { label: t('Rent') } } },
   },
-  words: { not_an_answer: ['hi'], pause: [], lead_in: [], task_starts: [] },
+  words: { not_an_answer: ['hi'], bot_name: [], no_name: [], pause: [], lead_in: [], task_starts: [] },
 }
 const FRIEND = 222222222
 const cleanup: (() => void)[] = []

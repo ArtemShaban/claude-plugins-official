@@ -33,6 +33,8 @@ type Texts = Record<UiLang, string>
 export type TalkButton = {
   /** 'telegram-name' = his first name from Telegram; no name → the button is left out. */
   label: Texts | 'telegram-name'
+  /** An emoji before the label; a tick or the mark of a press takes its place. */
+  icon?: string
   /** The answer comes as his next message; this text is the toast of the press. */
   type?: Texts
   location?: true
@@ -48,7 +50,8 @@ export type TalkScreen = {
   messages: Texts[]
   /** The question alone, for a repeat; none → the last message. */
   again?: Texts
-  typed?: 'name' | 'place' | 'task'
+  /** What his own words are here; 'words' = the answer itself, read by the agent at the hand-over. */
+  typed?: 'name' | 'place' | 'task' | 'words'
   keyboard?: 'under-the-field'
   tick?: { all: string; next: string }
   rows?: string[][]
@@ -59,7 +62,7 @@ export type TalkData = {
   order: string[]
   progress: { filled: string; empty: string; of: number; label: Texts }
   screens: Record<string, TalkScreen>
-  words: { not_an_answer: string[]; pause: string[]; lead_in: string[]; task_starts: string[] }
+  words: { not_an_answer: string[]; bot_name: string[]; no_name: string[]; pause: string[]; lead_in: string[]; task_starts: string[] }
 }
 
 const LANGS: UiLang[] = ['en', 'ru', 'id']
@@ -92,7 +95,7 @@ export function loadTalkData(file: string): TalkData {
       if (Buffer.byteLength(pressData(id, key)) > 64) throw new Error(`press data too long: ${id}.${key}`)
     }
   }
-  for (const k of ['not_an_answer', 'pause', 'lead_in', 'task_starts'] as const) {
+  for (const k of ['not_an_answer', 'bot_name', 'no_name', 'pause', 'lead_in', 'task_starts'] as const) {
     if (!Array.isArray(d.words?.[k])) throw new Error(`no words.${k}`)
   }
   return d
@@ -108,6 +111,7 @@ export type TalkState = {
   part: number // messages of this screen already sent
   open: boolean // its question waits for his answer
   asked_again: boolean // the one repeat after «привет» / «ok» is used up on this screen
+  paused?: boolean // his last words were «пауза»: «продолжим» now asks the question again, it is no answer to it
   answers: Record<string, TalkAnswer>
   messages: Record<string, number[]>
   done_at?: string
@@ -181,29 +185,49 @@ const startsWithWords = (text: string, words: string): boolean => text === words
 
 const isOneOf = (text: string, list: string[]): boolean => list.some(w => norm(w) === norm(text))
 
-export function isNotAnAnswer(text: string, words: TalkData['words']): boolean {
-  return norm(text) === '' || isOneOf(text, words.not_an_answer)
+const startsWithOneOf = (text: string, list: string[]): boolean => list.some(w => startsWithWords(norm(text), norm(w)))
+
+/** The text without the longest of `list` it starts with; it starts with none → undefined. */
+function without(text: string, list: string[]): string | undefined {
+  const low = norm(text)
+  const lead = list.map(norm).filter(w => startsWithWords(low, w)).sort((a, b) => b.length - a.length)[0]
+  return lead && text.replace(/^[^\p{L}\p{N}]+/u, '').slice(lead.length)
 }
 
-/** His name from a typed or spoken answer: greetings and a lead-in dropped, up to 3 words left. undefined = not a name. */
-export function nameFrom(text: string, words: TalkData['words']): string | undefined {
-  let rest = text.trim()
-  for (let cut = true; cut; ) {
-    cut = false
-    rest = rest.replace(/^[^\p{L}\p{N}]+/u, '')
-    const low = norm(rest)
-    const lead = [...words.lead_in, ...words.not_an_answer]
-      .filter(w => startsWithWords(low, norm(w)))
-      .sort((a, b) => b.length - a.length)[0]
-    // A greeting that is the whole rest is no name; a lead-in alone («Я») neither.
-    if (lead) {
-      rest = rest.slice(norm(lead).length)
-      cut = true
-    }
+/** One greeting (or «ok») less, with the bot's own name right after it: «Hi Sam, …» greets the bot. */
+function withoutGreeting(text: string, words: TalkData['words']): string | undefined {
+  const rest = without(text, words.not_an_answer)
+  return rest === undefined ? undefined : (without(rest, words.bot_name) ?? rest)
+}
+
+/** Nothing but greetings: «привет», «Привет, Sam!», «ок, спасибо», an emoji. */
+export function isNotAnAnswer(text: string, words: TalkData['words']): boolean {
+  let rest: string | undefined = text
+  while (rest !== undefined && norm(rest) !== '') rest = withoutGreeting(rest, words)
+  return rest !== undefined
+}
+
+/** His name from a typed or spoken answer: greetings and a lead-in dropped, up to 3 words left, nothing after a comma.
+ * null = he would rather not say; undefined = something else, for the agent. */
+export function nameFrom(text: string, words: TalkData['words']): string | null | undefined {
+  let rest = text
+  // «tidak mau» starts with a «tidak» that is no answer by itself: the refusal is looked for first.
+  while (!startsWithOneOf(rest, words.no_name)) {
+    const less = withoutGreeting(rest, words) ?? without(rest, words.lead_in)
+    if (less === undefined) break
+    rest = less
   }
-  rest = rest.replace(/[\s.,!…)]+$/u, '').replace(/\s+/g, ' ')
+  const refused = startsWithOneOf(rest, words.no_name)
+  rest = rest.replace(/^[^\p{L}\p{N}]+/u, '')
+  const end = rest.search(refused ? /[,!.;\n]/ : /[,!]/)
+  if (end >= 0) {
+    if (!isNotAnAnswer(rest.slice(end), words)) return undefined
+    rest = rest.slice(0, end)
+  }
+  rest = rest.replace(/[\s.…)]+$/u, '').replace(/\s+/g, ' ')
+  if (refused) return rest.includes('?') || rest.split(' ').length > 5 ? undefined : null
   if (!rest || /[?@/\\<>{}\[\]:;\d\n]/.test(rest) || rest.split(' ').length > 3 || rest.length > 40) return undefined
-  if (words.task_starts.some(w => startsWithWords(norm(rest), norm(w)))) return undefined
+  if (startsWithOneOf(rest, words.task_starts)) return undefined
   return rest[0].toUpperCase() + rest.slice(1)
 }
 
@@ -348,6 +372,8 @@ export function createFirstTalk(d: FirstTalkDeps) {
     return l === 'telegram-name' ? telegramName : l[lang()]
   }
 
+  const iconOf = (key: string, s: TalkScreen): string => (s.buttons![key].icon ? `${s.buttons![key].icon} ` : '')
+
   /** The keys his ticks cover, «all of it» included when everything is ticked. */
   function ticked(s: TalkScreen, step: string): Set<string> {
     const picks = new Set(state.answers[step]?.keys ?? [])
@@ -364,7 +390,7 @@ export function createFirstTalk(d: FirstTalkDeps) {
         .map(row => row.flatMap(key => {
           const label = labelOf(key, s)
           if (!label) return []
-          return [{ text: `${key === pressed ? PRESSED : ticks?.has(key) ? TICK : ''}${label}`, callback_data: pressData(step, key) }]
+          return [{ text: `${key === pressed ? PRESSED : ticks?.has(key) ? TICK : iconOf(key, s)}${label}`, callback_data: pressData(step, key) }]
         }))
         .filter(row => row.length),
     }
@@ -372,7 +398,7 @@ export function createFirstTalk(d: FirstTalkDeps) {
 
   function underTheField(s: TalkScreen): ReplyKeyboardMarkup {
     return {
-      keyboard: s.rows!.map(row => row.map(key => ({ text: labelOf(key, s)!, ...(s.buttons![key].location ? { request_location: true as const } : {}) }))),
+      keyboard: s.rows!.map(row => row.map(key => ({ text: `${iconOf(key, s)}${labelOf(key, s)!}`, ...(s.buttons![key].location ? { request_location: true as const } : {}) }))),
       resize_keyboard: true,
       one_time_keyboard: true,
     }
@@ -434,6 +460,7 @@ export function createFirstTalk(d: FirstTalkDeps) {
     state.part = 0
     state.open = false
     state.asked_again = false
+    delete state.paused
     repeatWanted = false
     clearTimeout(repeatTimer)
   }
@@ -677,7 +704,7 @@ export function createFirstTalk(d: FirstTalkDeps) {
         if (state.answers[data.order[0]]?.key === 'tg' || state.step === data.order[0]) await learnName(d.ownerId()!)
         await inOrder(async () => {
           const a = state.answers[data.order[0]]
-          name = a?.key === 'tg' ? telegramName : a?.msg != null ? nameFrom(wordsOf(a.msg) ?? '', data.words) : undefined
+          name = a?.key === 'tg' ? telegramName : a?.msg != null ? nameFrom(wordsOf(a.msg) ?? '', data.words) ?? undefined : undefined
           await run()
         })
       })().catch(err => line(state.step, 'begin-failed', undefined, err))
@@ -725,13 +752,21 @@ export function createFirstTalk(d: FirstTalkDeps) {
           await choose(said1)
           return { consumed: true as const }
         }
+        const { paused } = state
+        delete state.paused
         if (isOneOf(body, data.words.pause)) {
           // «pause» is no place and no task; the agent answers it and the question waits, not repeated at once.
           const r = toAgent()
           repeatWanted = false
+          state.paused = true
+          save()
           return r
         }
-        if (isNotAnAnswer(body, data.words)) {
+        // A task («закажи такси») is no place and no yes or no: the agent takes it, the question waits.
+        const answer = !body.includes('?') && body.length <= PLACE_MAX && !startsWithOneOf(body, data.words.task_starts)
+        const noAnswer = isNotAnAnswer(body, data.words)
+        if (s.typed === 'words' && answer && !(paused && noAnswer)) return own(m.msgId, body)
+        if (noAnswer) {
           if (!state.asked_again) {
             state.asked_again = true
             await askAgain()
@@ -743,11 +778,16 @@ export function createFirstTalk(d: FirstTalkDeps) {
         }
         if (s.typed === 'name') {
           const n = nameFrom(body, data.words)
+          if (n === null) {
+            line(state.step, 'answer')
+            await answered({ key: 'none' })
+            return { consumed: true as const }
+          }
           if (!n) return toAgent()
           name = n
           return own(m.msgId, n)
         }
-        if (s.typed === 'place' && !body.includes('?') && body.length <= PLACE_MAX) return own(m.msgId, body)
+        if (s.typed === 'place' && answer) return own(m.msgId, body)
         if (s.typed === 'task') {
           // His own task ends the script: this very message is the hand-over, with its full envelope.
           state.answers[state.step] = { ...(state.answers[state.step]?.keys ? { keys: state.answers[state.step].keys } : {}), msg: m.msgId }

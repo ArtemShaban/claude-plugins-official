@@ -23,21 +23,21 @@ const DATA = {
     S1b: { messages: [t('tip 1'), t('tip 2')] },
     S4: {
       progress: 1, messages: [t('Where?')], typed: 'place', keyboard: 'under-the-field', rows: [['location', 'skip']],
-      buttons: { location: { label: t('Send location'), location: true }, skip: { label: t('Skip') } },
+      buttons: { location: { icon: '📍', label: t('Send location'), location: true }, skip: { label: t('Skip') } },
     },
-    S4a: { when: { screen: 'S4', not: 'skip' }, progress: 2, messages: [t('Live here?')], rows: [['live', 'trip']], buttons: { live: { label: t('Live') }, trip: { label: t('Trip') } } },
-    S4b: { when: { screen: 'S4a', is: 'trip' }, progress: 3, messages: [t('Until?')], rows: [['week']], buttons: { week: { label: t('Week') } } },
+    S4a: { when: { screen: 'S4', not: 'skip' }, progress: 2, messages: [t('Live here?')], typed: 'words', rows: [['live', 'trip']], buttons: { live: { label: t('Live') }, trip: { label: t('Trip') } } },
+    S4b: { when: { screen: 'S4a', is: 'trip' }, progress: 3, messages: [t('Until?')], typed: 'words', rows: [['week']], buttons: { week: { label: t('Week') } } },
     S5: {
       messages: [t('Areas?')], typed: 'task', tick: { all: 'all', next: 'next' }, rows: [['home', 'work'], ['all'], ['next']],
-      buttons: { home: { label: t('Home') }, work: { label: t('Work') }, all: { label: t('All') }, next: { label: t('Next') } },
+      buttons: { home: { icon: '🏠', label: t('Home') }, work: { label: t('Work') }, all: { icon: '✨', label: t('All') }, next: { label: t('Next') } },
     },
     S6: {
       messages: [t('[Name], pick.')], typed: 'task', rows: [['cleaner'], ['rent'], ['own', 'skip']],
-      buttons: { cleaner: { label: t('Cleaner'), needs: 'whatsapp' }, rent: { label: t('Rent') }, own: { label: t('Own'), type: t('Say it') }, skip: { label: t('Skip'), closing: t('Any time') } },
+      buttons: { cleaner: { icon: '🏠', label: t('Cleaner'), needs: 'whatsapp' }, rent: { label: t('Rent') }, own: { label: t('Own'), type: t('Say it') }, skip: { label: t('Skip'), closing: t('Any time') } },
     },
-    S6a: { when: { needs: 'whatsapp' }, messages: [t('WhatsApp?')], rows: [['connect'], ['skip']], buttons: { connect: { label: t('Connect') }, skip: { label: t('Skip') } } },
+    S6a: { when: { needs: 'whatsapp' }, messages: [t('WhatsApp?')], typed: 'words', rows: [['connect'], ['skip']], buttons: { connect: { label: t('Connect') }, skip: { label: t('Skip') } } },
   },
-  words: { not_an_answer: ['привет', 'ок', 'hi', 'ok', 'продолжим'], pause: ['пауза', 'не сейчас'], lead_in: ['меня зовут', 'я', "i'm", 'my name is'], task_starts: ['найди', 'find'] },
+  words: { not_an_answer: ['привет', 'ок', 'hi', 'ok', 'да', 'продолжим'], bot_name: ['sam'], no_name: ['не хочу', "i'd rather not"], pause: ['пауза', 'не сейчас'], lead_in: ['меня зовут', 'я', "i'm", 'my name is'], task_starts: ['найди', 'find'] },
 }
 
 const homes: string[] = []
@@ -201,7 +201,7 @@ describe('buttons (AC4)', () => {
     await w.press('tg')
     expect(labels(w.tg.seen[0])).toEqual([['✅ Maya', 'Another', 'Skip']])
     expect(texts(w.tg).slice(1)).toEqual(['Nice, Maya!', 'tip 1', 'tip 2', '#-- About\nWhere?'])
-    expect(w.last()).toMatchObject({ field: true, bold: 'About', rows: [[{ text: 'Send location', location: true }, { text: 'Skip' }]] })
+    expect(w.last()).toMatchObject({ field: true, bold: 'About', rows: [[{ text: '📍 Send location', location: true }, { text: 'Skip' }]] })
     await w.say('(location: 1, 2)', { kind: 'location', msgId: 7 })
     expect(w.tg.seen.filter(m => m.removesField).map(m => m.deleted)).toEqual([true])
     expect(w.last().text).toBe('##- About\nLive here?')
@@ -209,16 +209,16 @@ describe('buttons (AC4)', () => {
     expect(w.last().text).toBe('### About\nUntil?')
     await w.press('week')
     await w.press('home')
-    expect(labels(w.last())).toEqual([['✓ Home', 'Work'], ['All'], ['Next']])
+    expect(labels(w.last())).toEqual([['✓ Home', 'Work'], ['✨ All'], ['Next']]) // a tick stands in place of the icon
     await w.press('home')
-    expect(labels(w.last())).toEqual([['Home', 'Work'], ['All'], ['Next']])
+    expect(labels(w.last())).toEqual([['🏠 Home', 'Work'], ['✨ All'], ['Next']])
     await w.press('all')
     expect(labels(w.last())).toEqual([['✓ Home', '✓ Work'], ['✓ All'], ['Next']])
     await w.press('home')
-    expect(labels(w.last())).toEqual([['Home', '✓ Work'], ['All'], ['Next']])
+    expect(labels(w.last())).toEqual([['🏠 Home', '✓ Work'], ['✨ All'], ['Next']])
     const areas = w.last()
     await w.press('next')
-    expect(labels(areas)).toEqual([['Home', '✓ Work'], ['All'], ['✅ Next']])
+    expect(labels(areas)).toEqual([['🏠 Home', '✓ Work'], ['✨ All'], ['✅ Next']])
     expect(w.last().text).toBe('Maya, pick.')
     await w.press('cleaner')
     expect(w.last().text).toBe('WhatsApp?')
@@ -276,6 +276,8 @@ describe('typed and spoken answers (AC5)', () => {
   test.each([
     ['Аня', 'Аня'], ['меня зовут аня', 'Аня'], ['Привет! Я Аня.', 'Аня'], ["Hi, I'm Mary Ann", 'Mary Ann'], ['Arr', 'Arr'], ['Яна', 'Яна'],
     ['найди уборщицу', undefined], ['это безопасно?', undefined], ['я живу на Бали уже год', undefined], ['Я', undefined], ['привет', undefined], ['call +62 812', undefined],
+    ['Sam', 'Sam'], ["Hi Sam, I'm Bob", 'Bob'], ['Bob, hi Sam!', 'Bob'], ['Mr. Smith', 'Mr. Smith'], ['Bob, find a cleaner', undefined],
+    ['Не хочу', null], ["ok, I'd rather not say", null], ['не хочу, привет', null], ['Не хочу. Найди такси', undefined], ['не хочу?', undefined],
   ])('name from «%s» → %s', (said, want) => {
     expect(nameFrom(said, { ...DATA.words, lead_in: [...DATA.words.lead_in, 'это'] })).toBe(want as never)
   })
