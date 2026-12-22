@@ -4,7 +4,8 @@
  * core (`.claude/skills/user-onboarding/first-talk.json` — texts, labels, rows, order), at once, in a fixed order, with
  * real buttons. After it the session gets ONE hand-over and the agent goes on (skill user-onboarding).
  *
- * Who gets it: only an install whose owner has never talked to it (isNew below) or whose script is not finished yet.
+ * Who gets it: only an install made with this script in its core whose owner has never talked to it (isNew below), or
+ * one whose script is not finished yet. An install made before the script came never gets it, whatever it holds.
  * Everybody else: `active()` is false from the first line and nothing here runs.
  * Only the install owner, only in his private chat: anyone else's press, text or location changes nothing.
  *
@@ -13,7 +14,8 @@
  * Log: ~/.local/state/sam/first-talk.log (the folder the host's client-logs collects) — time, step, event, ms, error class; no texts, names or places.
  * Never throws into the channel: a broken data file or state = off + one log line, the agent leads as before.
  */
-import { existsSync, mkdirSync, readFileSync, readdirSync, renameSync, statSync, writeFileSync } from 'fs'
+import { spawnSync } from 'child_process'
+import { existsSync, mkdirSync, readFileSync, readdirSync, realpathSync, renameSync, statSync, writeFileSync } from 'fs'
 import { dirname, join } from 'path'
 import { GrammyError, InputFile, type Api } from 'grammy'
 import type { InlineKeyboardMarkup, ReplyKeyboardMarkup } from 'grammy/types'
@@ -121,7 +123,7 @@ function freshState(now: Date): TalkState {
 
 /** Never talked before: no line of either side in his private chat's archive and no user-profile card. An unreadable
  * folder is «not new»: silence towards a new person is repaired by the agent, a second first talk is not. */
-export function isNew(home: string, ownerId: string): boolean {
+export function neverTalked(home: string, ownerId: string): boolean {
   const root = archiveRoot(home)
   if (!root) return false
   if (existsSync(join(samDataDir(home), 'memory', 'cards', 'user-profile.md'))) return false
@@ -131,6 +133,26 @@ export function isNew(home: string, ownerId: string): boolean {
   } catch (err) {
     return (err as NodeJS.ErrnoException).code === 'ENOENT'
   }
+}
+
+/** Made with the first talk already in its core. The installer writes the release tag it cloned the core at into that
+ * clone's own git config, once (`sam.installTag`; core's release-watch.sh reads it too); here that tag must hold the data
+ * file. An install made before the first release with the file — one still waiting for its person too — has an older tag
+ * or none, and no later release changes that: nothing to set, no date to compare. Any doubt (no git, no tag) → false. */
+export function madeWithFirstTalk(coreDir: string): boolean {
+  try {
+    const core = realpathSync(coreDir) // a client's sam-core is a link to a clone another user owns
+    const git = (...args: string[]) =>
+      spawnSync('git', ['-c', `safe.directory=${core}`, '-C', core, ...args], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], timeout: 5000 })
+    const tag = git('config', '--local', '--get', 'sam.installTag').stdout?.trim()
+    return !!tag && git('cat-file', '-e', `refs/tags/${tag}:${SKILL_REL}/${DATA_NAME}`).status === 0
+  } catch {
+    return false
+  }
+}
+
+export function isNew(home: string, ownerId: string, coreDir: string = coreDirOf(home)): boolean {
+  return neverTalked(home, ownerId) && madeWithFirstTalk(coreDir)
 }
 
 /** A linked WhatsApp account in his config.json. Unreadable → none. */
@@ -230,7 +252,8 @@ export const logPathOf = (home: string): string => join(home, '.local/state/sam/
 export function createFirstTalk(d: FirstTalkDeps) {
   const now = d.now ?? Date.now
   const statePath = statePathOf(d.home)
-  const skillDir = join(d.coreDir ?? coreDirOf(d.home), SKILL_REL)
+  const coreDir = d.coreDir ?? coreDirOf(d.home)
+  const skillDir = join(coreDir, SKILL_REL)
   const logPath = logPathOf(d.home)
   const write = createStateLineWriter({ file: logPath, goesOn: 'the first talk continues', log: d.log })
   const line = (step: string, event: string, ms?: number, err?: unknown) => {
@@ -278,7 +301,10 @@ export function createFirstTalk(d: FirstTalkDeps) {
     const owner = d.ownerId()
     let old: Partial<TalkState> | undefined
     if (existsSync(statePath)) old = JSON.parse(readFileSync(statePath, 'utf8')) as Partial<TalkState>
-    if (existsSync(file) && old?.step !== 'done' && owner && (old || isNew(d.home, owner))) {
+    const candidate = existsSync(file) && old?.step !== 'done' && !!owner && (!!old || neverTalked(d.home, owner))
+    if (candidate && !old && !madeWithFirstTalk(coreDir)) {
+      line('-', 'made-before-first-talk') // the agent leads, as before
+    } else if (candidate) {
       data = loadTalkData(file)
       const s = { ...freshState(new Date(now())), ...(old ?? {}) } as TalkState
       if (!s.step) s.step = data.order[0]

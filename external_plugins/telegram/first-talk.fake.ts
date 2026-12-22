@@ -2,7 +2,8 @@
  * A fake Telegram for the first talk (first-talk.ts): the module runs for real, in a throw-away HOME, against an
  * in-memory chat. Used by first-talk.test.ts and by the replay tool (first-talk.replay.ts). No network, no token.
  */
-import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'fs'
+import { spawnSync } from 'child_process'
+import { mkdirSync, mkdtempSync, readFileSync, symlinkSync, writeFileSync } from 'fs'
 import { tmpdir } from 'os'
 import { join } from 'path'
 import { GrammyError, type Api } from 'grammy'
@@ -76,16 +77,53 @@ export function fakeTelegram(firstName: string | undefined = 'Maya') {
   return f
 }
 
-/** A throw-away install: HOME with sam-data (config) and the skill folder's files under sam-core. */
-export function fakeInstall(skillFiles: Record<string, string | Uint8Array>, lang = 'en', config: Record<string, unknown> = {}): { home: string; stateDir: string; data: string } {
+/** When the install was made, by what its core clone says (first-talk.ts madeWithFirstTalk):
+ * with-it — cloned at the release that brought the skill files · with-it-moved — the same, then moved to a later release ·
+ * before-it — cloned at an older release, the files came by an update (a place still waiting for its person too) ·
+ * no-mark — no `sam.installTag` (every install made before the installer wrote it) · lost-tag — a tag git does not have ·
+ * no-git — not a clone. */
+export type Made = 'with-it' | 'with-it-moved' | 'before-it' | 'no-mark' | 'lost-tag' | 'no-git'
+
+const GIT_ENV = {
+  PATH: process.env.PATH, HOME: '/nonexistent', GIT_CONFIG_NOSYSTEM: '1',
+  GIT_AUTHOR_NAME: 't', GIT_AUTHOR_EMAIL: 't@t', GIT_COMMITTER_NAME: 't', GIT_COMMITTER_EMAIL: 't@t',
+}
+
+function makeClone(core: string, made: Made, writeFiles: () => void): void {
+  const git = (...args: string[]) => {
+    const r = spawnSync('git', ['-C', core, ...args], { env: GIT_ENV, encoding: 'utf8' })
+    if (r.status !== 0) throw new Error(`git ${args[0]}: ${r.stderr}`)
+  }
+  const release = (tag: string) => {
+    git('add', '-A')
+    git('commit', '-q', '--allow-empty', '-m', tag)
+    git('tag', '-a', '-m', tag, tag)
+  }
+  if (made === 'no-git') return writeFiles()
+  git('init', '-q')
+  release('v2026.12.22.3')
+  writeFiles()
+  release('v2026.12.23')
+  if (made === 'with-it-moved') release('v2026.12.24')
+  const mark = { 'with-it': 'v2026.12.23', 'with-it-moved': 'v2026.12.23', 'before-it': 'v2026.12.22.3', 'lost-tag': 'v2026.12.99', 'no-mark': '' }[made]
+  if (mark) git('config', '--local', 'sam.installTag', mark)
+}
+
+/** A throw-away install: HOME with sam-data (config) and, as on a client's place, sam-core = a link to a clone. */
+export function fakeInstall(skillFiles: Record<string, string | Uint8Array>, lang = 'en', config: Record<string, unknown> = {}, made: Made = 'with-it'): { home: string; stateDir: string; data: string } {
   const home = mkdtempSync(join(tmpdir(), 'tg-first-talk-'))
   const base = join(home, 'Workspace', 'ClaudeProjects')
   const data = join(base, 'sam-data')
-  const skill = join(base, 'sam-core', '.claude', 'skills', 'user-onboarding')
+  const clone = join(home, 'clone')
+  const skill = join(clone, '.claude', 'skills', 'user-onboarding')
   const stateDir = join(home, 'state')
-  for (const p of [data, join(skill, 'assets'), stateDir]) mkdirSync(p, { recursive: true })
+  for (const p of [data, clone, stateDir]) mkdirSync(p, { recursive: true })
+  symlinkSync(clone, join(base, 'sam-core'))
   writeFileSync(join(data, 'config.json'), JSON.stringify({ user: { telegram_chat_id: OWNER, language: lang }, ...config }))
-  for (const [n, body] of Object.entries(skillFiles)) writeFileSync(join(skill, n), body)
+  makeClone(clone, made, () => {
+    mkdirSync(join(skill, 'assets'), { recursive: true })
+    for (const [n, body] of Object.entries(skillFiles)) writeFileSync(join(skill, n), body)
+  })
   return { home, stateDir, data }
 }
 

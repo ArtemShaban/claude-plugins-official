@@ -8,7 +8,7 @@ import { afterAll, describe, expect, test } from 'bun:test'
 import { appendFileSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'fs'
 import { join } from 'path'
 import { DATA_NAME, logPathOf } from './first-talk'
-import { OWNER, fakeInstall, until } from './first-talk.fake'
+import { OWNER, fakeInstall, until, type Made } from './first-talk.fake'
 
 const t = (s: string) => ({ en: s, ru: s, id: s })
 const DATA = {
@@ -27,8 +27,8 @@ const FRIEND = 222222222
 const cleanup: (() => void)[] = []
 afterAll(() => { for (const c of cleanup.splice(0)) c() })
 
-function start(o: { token?: boolean; old?: boolean; data?: boolean } = {}) {
-  const at = fakeInstall(o.data === false ? {} : { [DATA_NAME]: JSON.stringify(DATA) })
+function start(o: { token?: boolean; old?: boolean; data?: boolean; made?: Made } = {}) {
+  const at = fakeInstall(o.data === false ? {} : { [DATA_NAME]: JSON.stringify(DATA) }, 'en', {}, o.made)
   const updates = join(at.home, 'updates.jsonl')
   const callsLog = join(at.home, 'calls.jsonl')
   const allowed = join(at.home, 'allowed')
@@ -211,15 +211,15 @@ describe('a new install without a token', () => {
 })
 
 describe('an install that already talks (AC6)', () => {
-  test.each([['with an archive', { old: true }], ['with a core that has no data file', { data: false }]])('%s, no token → exits as before, with the startup-error line', async (_n, o) => {
+  test.each([['with an archive', { old: true }], ['with a core that has no data file', { data: false }], ['with an empty archive, made before the first talk', { made: 'before-it' as const }]])('%s, no token → exits as before, with the startup-error line', async (_n, o) => {
     const s = start(o)
     expect(await s.child.exited).toBe(1)
     expect(readFileSync(join(s.stateDir, 'shutdown.log'), 'utf8')).toContain('startup-error: TELEGRAM_BOT_TOKEN not set')
     expect(existsSync(join(s.stateDir, 'bot.pid'))).toBe(false)
     expect(existsSync(join(s.data, 'state', 'onboarding'))).toBe(false)
   }, 10000)
-  test('with a token: nothing is sent, his /start and «hi» wake the session as before', async () => {
-    const s = start({ token: true, old: true })
+  test.each([['with an archive', { old: true }], ['with an empty archive, made before the first talk', { made: 'before-it' as const }]])('%s, with a token: nothing is sent, his /start and «hi» wake the session as before', async (_n, o) => {
+    const s = start({ token: true, ...o })
     s.allow()
     s.say({ text: '/start' })
     s.say({ text: 'hi' })
@@ -228,6 +228,6 @@ describe('an install that already talks (AC6)', () => {
     expect(s.wakes().some(w => Object.keys(w.meta).some(k => k.startsWith('first_talk')))).toBe(false)
     await new Promise(r => setTimeout(r, 1200))
     expect([...new Set(s.calls().map(c => c.method))].sort()).toEqual(['deleteWebhook', 'getMe']) // grammY's own start, no more
-    expect(existsSync(logPathOf(s.home))).toBe(false)
+    expect(existsSync(join(s.data, 'state', 'onboarding'))).toBe(false)
   }, 15000)
 })

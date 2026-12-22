@@ -126,9 +126,11 @@ buttons, ticks and a location request, the first task — from one data file of 
 `.claude/skills/user-onboarding/first-talk.json` (texts in three languages, labels, rows, order). The session is not woken
 for an answer the script understands; it gets one hand-over at the end.
 
-- **Who gets it:** the data file is there, the script is not finished, and the owner has never talked to this bot (no line
-  of either side in his private chat's archive, no `memory/cards/user-profile.md`). Everybody else: nothing of it runs.
-  Only the install owner in his private chat can move it.
+- **Who gets it:** the data file is there, the script is not finished, the owner has never talked to this bot (no line of
+  either side in his private chat's archive, no `memory/cards/user-profile.md`), and the install was made with the data
+  file already in its core: the release tag in the core clone's git config (`sam.installTag`, written once by the
+  installer) holds that file. So an install made before the first release with it — one still waiting for its person
+  too — never gets it. Everybody else: nothing of it runs. Only the install owner in his private chat can move it.
 - **Without a token** such an install does not exit: the MCP side answers, `bot.pid` is written, the token file is re-read
   four times a second and polling starts when the token is there. Any other install without a token exits as before.
 - **Greeting:** the bot tries a harmless call (`sendChatAction`) every second (after 10 min every 10 s, up to 24 h) and

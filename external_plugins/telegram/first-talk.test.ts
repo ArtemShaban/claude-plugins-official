@@ -7,7 +7,7 @@ import { afterEach, describe, expect, test } from 'bun:test'
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'fs'
 import { join } from 'path'
 import { DATA_NAME, isNew, logPathOf, nameFrom, statePathOf, waitForToken } from './first-talk'
-import { OWNER, fakeInstall, fakeTelegram, refusal, runTalk, until } from './first-talk.fake'
+import { OWNER, fakeInstall, fakeTelegram, refusal, runTalk, until, type Made } from './first-talk.fake'
 
 const t = (s: string) => ({ en: s, ru: `ру ${s}`, id: `id ${s}` })
 const DATA = {
@@ -43,8 +43,8 @@ const DATA = {
 const homes: string[] = []
 afterEach(() => { for (const h of homes.splice(0)) rmSync(h, { recursive: true, force: true }) })
 
-function setup(o: { lang?: string; config?: Record<string, unknown>; data?: unknown; before?: (at: ReturnType<typeof fakeInstall>) => void; over?: Record<string, unknown>; name?: string } = {}) {
-  const at = fakeInstall({ [DATA_NAME]: typeof o.data === 'string' ? o.data : JSON.stringify(o.data ?? DATA), 'assets/p.png': 'png' }, o.lang, o.config)
+function setup(o: { lang?: string; config?: Record<string, unknown>; data?: unknown; made?: Made; before?: (at: ReturnType<typeof fakeInstall>) => void; over?: Record<string, unknown>; name?: string } = {}) {
+  const at = fakeInstall({ [DATA_NAME]: typeof o.data === 'string' ? o.data : JSON.stringify(o.data ?? DATA), 'assets/p.png': 'png' }, o.lang, o.config, o.made)
   homes.push(at.home)
   o.before?.(at)
   const tg = fakeTelegram(o.name)
@@ -96,6 +96,29 @@ describe('who gets it (AC6)', () => {
     expect(w.tg.calls).toEqual([])
     expect(existsSync(statePathOf(w.at.home)) ? readFileSync(statePathOf(w.at.home), 'utf8') : null).toBe(had)
     expect(existsSync(logPathOf(w.at.home))).toBe(false)
+  })
+  test.each(['before-it', 'no-mark', 'lost-tag', 'no-git'] as Made[])('made before the first talk (%s), archive empty, no card → silent for good, one log line', async made => {
+    const w = setup({ made })
+    expect(w.talk.active()).toBe(false)
+    expect(isNew(w.at.home, OWNER)).toBe(false)
+    w.talk.begin()
+    expect(await w.say('/start')).toBeNull()
+    expect(await w.say('hi')).toBeNull()
+    await new Promise(r => setTimeout(r, 40))
+    expect([w.tg.seen, w.tg.calls, w.errors]).toEqual([[], [], []])
+    expect(existsSync(statePathOf(w.at.home))).toBe(false) // no file → the agent leads (skill user-onboarding)
+    expect(readFileSync(logPathOf(w.at.home), 'utf8').trim().split('\n').map(l => l.match(/event=(\S+)/)![1])).toEqual(['made-before-first-talk'])
+  })
+  test('made with it, then moved to a later release before its person came → still new', () => {
+    expect(setup({ made: 'with-it-moved' }).talk.active()).toBe(true)
+  })
+  test("a client's clone belongs to another user: git still answers", () => {
+    process.env.GIT_TEST_ASSUME_DIFFERENT_OWNER = '1' // git's own switch for its «dubious ownership» refusal
+    try {
+      expect(setup().talk.active()).toBe(true)
+    } finally {
+      delete process.env.GIT_TEST_ASSUME_DIFFERENT_OWNER
+    }
   })
   test('no data file → off without a word; a broken one → off with one line', () => {
     const none = setup({ before: at => rmSync(join(at.home, 'Workspace/ClaudeProjects/sam-core/.claude/skills/user-onboarding', DATA_NAME)) })
