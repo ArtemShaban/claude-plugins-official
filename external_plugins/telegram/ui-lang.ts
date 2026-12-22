@@ -4,7 +4,7 @@
 // press is handled), never frozen at start — onboarding step 0 writes it mid-session (review F1).
 // Known: ru, en, id; anything else, absent or 'auto' → en.
 //
-// Only what the person SEES changes. Callback data (yn:y / yn:n / yn:d / yn:x), the reaction
+// Only what the person SEES changes. Callback data (yn:y / yn:n / yn:d / yn:x / yn:1-8), the reaction
 // envelope (👍 / 👎 / ✅, via="button") and its content «(button on message N: Да|Нет)» stay
 // byte-identical in every language — the session's readers never see a translation.
 

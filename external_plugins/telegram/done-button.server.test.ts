@@ -14,6 +14,7 @@ import { describe, test, expect, beforeAll, afterAll } from 'bun:test'
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'fs'
 import { join } from 'path'
 import { tmpdir } from 'os'
+import { SUFFIX_BUTTONS_NOT_HERE } from './yes-no'
 
 const OWNER = 111111111
 const OTHER = 222222222 // another allowlisted DM person — not the owner, not a co-owner
@@ -317,11 +318,56 @@ describe('reply done_button — the real call path (r1 f6, self-contained r2 f4)
   }
 })
 
+// `buttons` (spec sam-data dev/analysis/2026-12-22-buttons-everywhere-spec.md К1, К2) — the same real call path.
+describe('reply buttons — the real call path', () => {
+  const THREE_KB = { inline_keyboard: [[{ text: 'Утром', callback_data: 'yn:1' }], [{ text: 'Вечером', callback_data: 'yn:2' }], [{ text: 'Не надо', callback_data: 'yn:3' }]] }
+  test('switch on: three buttons on the LAST chunk only; result «+buttons»', async () => {
+    setSwitch(true)
+    const r = await reply({ text: LONG, buttons: ['Утром', 'Вечером', 'Не надо'] })
+    expect(r.isError, r.text + stderr.slice(-1000)).toBe(false)
+    expect(r.text.endsWith(' +buttons')).toBe(true)
+    expect(r.sent.length).toBeGreaterThanOrEqual(3)
+    for (const s of r.sent.slice(0, -1)) expect(s.reply_markup).toBeNull()
+    expect(r.sent[r.sent.length - 1].reply_markup).toEqual(THREE_KB)
+  })
+  test('switch off: the text goes, no markup, the result says so', async () => {
+    setSwitch(false)
+    const r = await reply({ text: 'когда?', buttons: ['Утром', 'Вечером'] })
+    setSwitch(true)
+    expect(r.isError).toBe(false)
+    expect(r.sent.length).toBe(1)
+    expect(r.sent[0].reply_markup).toBeNull()
+    expect(r.text).toContain(' — buttons off, answer by text')
+  })
+  for (const [name, args] of [
+    ['0 labels', { buttons: [] }],
+    ['9 labels', { buttons: [...'123456789'] }],
+    ['an empty label', { buttons: ['a', ''] }],
+    ['33 characters', { buttons: ['Г'.repeat(33)] }],
+    ['a newline in a label', { buttons: ['a\nb'] }],
+    ['two equal labels', { buttons: ['a', 'a'] }],
+    ['yes_no', { buttons: ['a'], yes_no: true }],
+    ['done_button', { buttons: ['a'], done_button: 'Готово' }],
+    ['checklist', { buttons: ['a'], checklist: ['a', 'b'] }],
+    ['files', { buttons: ['a'], files: ['/nonexistent/x.png'] }],
+    ['voice', { buttons: ['a'], voice: true }],
+    ['as_owner_to', { buttons: ['a'], as_owner_to: '123456' }],
+  ] as const) {
+    test(`buttons — ${name}: an error, nothing sent`, async () => {
+      const r = await reply({ text: 'вопрос?', ...args })
+      expect(r.isError).toBe(true)
+      expect(r.text).toContain('buttons')
+      expect(r.sent).toEqual([])
+    })
+  }
+})
+
 // ── D-1049: buttons in an allowlisted group work exactly as in DM — the real server path ────────
 describe('buttons in groups — send side (AC-3)', () => {
   for (const [kind, args, onSuffix, notHere] of [
     ['yes_no', { yes_no: true }, ' +yes/no buttons', ' — no yes/no buttons: a press would not count in this chat; the answer comes by 👍/👎 or text'],
     ['done_button', { done_button: 'Готово' }, ' +done button', ' — no button: a press would not count in this chat, answer by text'],
+    ['buttons', { buttons: ['A', 'B'] }, ' +buttons', SUFFIX_BUTTONS_NOT_HERE],
   ] as const) {
     for (const [name, chat, ok] of [
       ["the owner's DM", OWNER, true],
@@ -382,10 +428,11 @@ async function pressE2E(fromId: number, chat: { id: number; type: string }, data
 
 describe('buttons in groups — press through the real callback path (AC-1 yn:d, AC-4, AC-5)', () => {
   const DONE_KB = [[{ text: 'Готово', callback_data: 'yn:d' }]]
+  const CHOICE_KB = [[{ text: 'A', callback_data: 'yn:1' }], [{ text: 'B', callback_data: 'yn:2' }]]
   const YN_KB = [[{ text: 'Да', callback_data: 'yn:y' }, { text: 'Нет', callback_data: 'yn:n' }]]
   const sg = (id: number) => ({ id, type: 'supergroup' })
   const dm = (id: number) => ({ id, type: 'private' })
-  for (const [data, kb] of [['yn:d', DONE_KB], ['yn:y', YN_KB]] as const) {
+  for (const [data, kb, label] of [['yn:d', DONE_KB, 'Готово'], ['yn:y', YN_KB, undefined], ['yn:2', CHOICE_KB, 'B']] as const) {
     for (const [name, from, chat, outcome] of [
       ['owner in own DM', OWNER, dm(OWNER), 'accepted'],
       ['owner in an allowlisted group with empty allowFrom', OWNER, sg(G_OPEN), 'accepted'],
@@ -405,7 +452,9 @@ describe('buttons in groups — press through the real callback path (AC-1 yn:d,
         if (outcome === 'accepted') {
           expect(press.length).toBe(1)
           expect(press[0].meta).toMatchObject({ event: 'reaction', chat_id: String(chat.id), message_id: '233', user_id: String(from), via: 'button' })
-          expect(Object.keys(press[0].meta).sort()).toEqual(['chat_id', 'event', 'message_id', 'reaction_added', 'ts', 'user', 'user_id', 'via'])
+          expect(Object.keys(press[0].meta).sort()).toEqual(['chat_id', 'event', 'message_id', 'reaction_added', ...(label ? ['reaction_label'] : []), 'ts', 'user', 'user_id', 'via'])
+          expect(press[0].meta.reaction_label).toBe(label)
+          expect(r.log[0]).toContain(` data=${data} `)
           expect(r.edits.length).toBe(1)
           expect(r.log[0]).toContain(`chat_id=${chat.id} `)
         } else {
@@ -491,6 +540,13 @@ describe('queue keyboard (D-1161) — plain reply into the owner DM', () => {
     restore()
   })
 
+  test('buttons on → only their inline markup, never the queue keyboard', async () => {
+    setQueue(true)
+    const r = await reply({ text: 'когда?', buttons: ['Утром'] })
+    expect(r.sent.map(s => s.reply_markup)).toEqual([{ inline_keyboard: [[{ text: 'Утром', callback_data: 'yn:1' }]] }])
+    restore()
+  })
+
   test('AC-3 checklist → only its inline markup', async () => {
     setQueue(true)
     const r = await reply({ text: 'Купить', checklist: ['хлеб', 'молоко'] })
@@ -504,6 +560,7 @@ describe('queue keyboard (D-1161) — plain reply into the owner DM', () => {
   for (const [kind, args] of [
     ['yes_no', { yes_no: true }],
     ['done_button', { done_button: 'Готово' }],
+    ['buttons', { buttons: ['A', 'B'] }],
   ] as const) {
     test(`rule (b): ${kind} asked but the buttons switch is off → plain, with the queue keyboard (owner's DM)`, async () => {
       setSwitch(false)

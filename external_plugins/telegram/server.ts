@@ -67,7 +67,7 @@ import { createSecretary, directResultText, loadSecretaryState, previewResultTex
 import { isWatched as isTopicWatched, topicWatch, wakeLine as topicWakeLine } from './topic-watch'
 import { catchUp, createKeeper, createOutStore, isOwnDeliveredMedia, rememberRichOriginal, type Download } from './chat-store'
 import { clipUtf16, safeName } from './text-clip'
-import { CO_OWNERS_FILE, SUFFIX_DONE_NOT_HERE, SUFFIX_DONE_OFF, SUFFIX_DONE_ON, SUFFIX_NOT_HERE, SUFFIX_OFF, SUFFIX_ON, buttonsCanCount, createButtonsLog, doneKeyboard, handleYesNoPress, readCoOwners, settingOn, wantsDoneButton, wantsYesNo, yesNoButtonsOn, yesNoKeyboard } from './yes-no'
+import { CO_OWNERS_FILE, SUFFIX_BUTTONS_NOT_HERE, SUFFIX_BUTTONS_OFF, SUFFIX_BUTTONS_ON, SUFFIX_DONE_NOT_HERE, SUFFIX_DONE_OFF, SUFFIX_DONE_ON, SUFFIX_NOT_HERE, SUFFIX_OFF, SUFFIX_ON, buttonsCanCount, choicesKeyboard, createButtonsLog, doneKeyboard, handleYesNoPress, readCoOwners, settingOn, wantsButtons, wantsDoneButton, wantsYesNo, yesNoButtonsOn, yesNoKeyboard } from './yes-no'
 import { QUEUE_KEYBOARD_SWITCH, queueKeyboardFor } from './queue-keyboard'
 import { uiLangOf } from './ui-lang'
 import {
@@ -1148,11 +1148,16 @@ mcp.setRequestHandler(ListToolsRequestSchema, async () => ({
           },
           yes_no: {
             type: 'boolean',
-            description: "Optional. true → a binary question to the owner gets two buttons «Да» «Нет» in one row (D-890). Only the owner or a co-owner may press, in their own DM or a group of the access list that lets them in; elsewhere the text goes plain and the result says a press would not count in this chat. The press arrives as the presser's reaction event (chat_id = the chat it was pressed in; user_id = who pressed; reaction_added 👍 for Да, 👎 for Нет) with via=\"button\"; afterwards the message shows the choice. Only when the setting `yes-no-buttons` is on (core default, or his sam-data override); otherwise the text goes plain and the result says the buttons are off. Cannot be combined with checklist, files, voice, as_owner_to or done_button. Three messages that need his own 👍 or «да» take the buttons too, and his «Да» press counts as it, under the same checks (him, his own DM or a group of the access list that lets him in, that very message — the same chat_id and message_id; his latest 👍 / removal / «Да» / «Нет» decides): a laws slot line, «Выдать инвайт <имя>?» (in his own DM only, never a group — D-1049), a preview of a message in his name. Any other message that needs his own 👍 — Telegram access (tools/tg-access-change.py), door teardown — goes without the buttons: no press counts there, «Нет» included (CLAUDE.md §10).",
+            description: "Optional. true → a binary question to the owner gets two buttons «Да» «Нет» in one row (D-890). Only the owner or a co-owner may press, in their own DM or a group of the access list that lets them in; elsewhere the text goes plain and the result says a press would not count in this chat. The press arrives as the presser's reaction event (chat_id = the chat it was pressed in; user_id = who pressed; reaction_added 👍 for Да, 👎 for Нет) with via=\"button\"; afterwards the message shows the choice. Only when the setting `yes-no-buttons` is on (core default, or his sam-data override); otherwise the text goes plain and the result says the buttons are off. Cannot be combined with checklist, files, voice, as_owner_to, done_button or buttons. Three messages that need his own 👍 or «да» take the buttons too, and his «Да» press counts as it, under the same checks (him, his own DM or a group of the access list that lets him in, that very message — the same chat_id and message_id; his latest 👍 / removal / «Да» / «Нет» decides): a laws slot line, «Выдать инвайт <имя>?» (in his own DM only, never a group — D-1049), a preview of a message in his name. Any other message that needs his own 👍 — Telegram access (tools/tg-access-change.py), door teardown — goes without the buttons: no press counts there, «Нет» included (CLAUDE.md §10).",
+          },
+          buttons: {
+            type: 'array',
+            items: { type: 'string' },
+            description: "Optional. 1-8 button labels under the message, one line each, at most 32 characters, no two equal, in the person's language: the possible answers to a question or an offer in it («Вариант A» · «Вариант B» · «Ни один»; «Да на всё»). One press = that answer; it arrives as the presser's reaction event with reaction_added ✅, via=\"button\" and the pressed label (reaction_label and the text), and the message then shows «✅ <label>». It is their choice, never a «да» where a rule needs one (money, a message in their name, a laws slot line, access) — there yes_no, or no buttons where the yes_no description says so. Same switch and same chats as yes_no; off, or a press would not count there → the text goes plain and the result says so. Cannot be combined with yes_no, done_button, checklist, files, voice or as_owner_to.",
           },
           done_button: {
             type: 'string',
-            description: "Optional. The label of ONE button under a message that gives the person a command or a task for their own hands and waits only for «done» — «Готово», or one fitting the task («Вошёл», «Оплатил»), in their language; one line, at most 32 characters. Only the owner or a co-owner may press, in their own DM or a group of the access list that lets them in (elsewhere the text goes plain and the result says a press would not count in this chat); the press arrives as the presser's reaction event with reaction_added ✅ and via=\"button\" and means only «done» — never «да» or consent. Afterwards the button reads «✅ <label>». Same switch as yes_no (`yes-no-buttons`); off → the text goes plain and the result says «button off, answer by text». Cannot be combined with yes_no, checklist, files, voice or as_owner_to.",
+            description: "Optional. The label of ONE button under a message that gives the person a command or a task for their own hands and waits only for «done» — «Готово», or one fitting the task («Вошёл», «Оплатил»), in their language; one line, at most 32 characters. Only the owner or a co-owner may press, in their own DM or a group of the access list that lets them in (elsewhere the text goes plain and the result says a press would not count in this chat); the press arrives as the presser's reaction event with reaction_added ✅ and via=\"button\" and means only «done» — never «да» or consent. Afterwards the button reads «✅ <label>». Same switch as yes_no (`yes-no-buttons`); off → the text goes plain and the result says «button off, answer by text». Cannot be combined with yes_no, buttons, checklist, files, voice or as_owner_to.",
           },
           silent: {
             type: 'boolean',
@@ -1192,7 +1197,7 @@ mcp.setRequestHandler(ListToolsRequestSchema, async () => ({
     },
     {
       name: 'edit_message',
-      description: 'Edit a message the bot previously sent. Useful for interim progress updates. Edits don\'t trigger push notifications — send a new reply when a long task completes so the user\'s device pings. In the owner\'s DM the queue buttons ride on the final text chunk of a plain reply when the switch read succeeded at send time; Telegram refuses to edit a message that carries them. Earlier chunks, and a final chunk sent without them, stay editable. If an edit is refused for this, send a new reply. Inline buttons (yes_no, done_button, checklist, the answered mark) stay on an edited message; if the message was sent with buttons and the result does not say they were kept, they are gone: send the button again in a new reply.',
+      description: 'Edit a message the bot previously sent. Useful for interim progress updates. Edits don\'t trigger push notifications — send a new reply when a long task completes so the user\'s device pings. In the owner\'s DM the queue buttons ride on the final text chunk of a plain reply when the switch read succeeded at send time; Telegram refuses to edit a message that carries them. Earlier chunks, and a final chunk sent without them, stay editable. If an edit is refused for this, send a new reply. Inline buttons (yes_no, buttons, done_button, checklist, the answered mark) stay on an edited message; if the message was sent with buttons and the result does not say they were kept, they are gone: send the button again in a new reply.',
       inputSchema: {
         type: 'object',
         properties: {
@@ -1276,6 +1281,10 @@ mcp.setRequestHandler(CallToolRequestSchema, async req => {
         const doneLabel = wantsDoneButton({ done_button: args.done_button, yes_no: args.yes_no, checklist: args.checklist, files, voice: args.voice, as_owner_to: args.as_owner_to })
         const doneHere = doneLabel != null && buttonsCountIn(chat_id)
         const doneOn = doneHere && yesNoButtonsOn(homedir(), undefined, { warn: safeStderr })
+        // `buttons` (yes-no.ts, spec 2026-12-22 §2.1): 1-8 options, same switch and chats; refused with either of the two above.
+        const choices = wantsButtons({ buttons: args.buttons, yes_no: args.yes_no, done_button: args.done_button, checklist: args.checklist, files, voice: args.voice, as_owner_to: args.as_owner_to })
+        const choicesHere = choices != null && buttonsCountIn(chat_id)
+        const choicesOn = choicesHere && yesNoButtonsOn(homedir(), undefined, { warn: safeStderr })
 
         // Secretary path (spec §2 C, D-876). Always returns or throws, so the
         // plain-reply code below is never affected. Sending in his name happens
@@ -1404,20 +1413,21 @@ mcp.setRequestHandler(CallToolRequestSchema, async req => {
           const replyMode = access.replyToMode ?? 'first'
           const chunks = chunk(text, limit, mode)
           // D-1161 (queue-keyboard.ts): a plain message into the owner's DM carries the queue buttons on its
-          // LAST chunk — only when no inline markup (yes_no / done_button) goes there and `queue-keyboard` is on.
+          // LAST chunk — only when no inline markup (yes_no / buttons / done_button) goes there and `queue-keyboard` is on.
           // Decided ONCE, before the first chunk: a reply already in progress keeps it when the switch is turned
           // off meanwhile (documented in core docs/owner-delivery-rule.md; r1 f8). settingOn never throws.
           const queueKb = queueKeyboardFor(
             chat_id,
             lockOwnerId(ACCESS_LOCK, readLockedAccess, OWNER_TG_ID),
-            yesNoOn || doneOn,
+            yesNoOn || doneOn || choicesOn,
             () => settingOn(QUEUE_KEYBOARD_SWITCH, homedir(), undefined, 'no queue keyboard, message sent without it', { strict: true, warn: safeStderr }),
           )
 
-          // The markup of the LAST message of this reply (at most one of the three; queueKb is null when either button is on).
+          // The markup of the LAST message of this reply (at most one of the four; queueKb is null when any button is on).
           const lastMarkup = {
             ...(yesNoOn ? { reply_markup: { inline_keyboard: yesNoKeyboard(uiLangOf(homedir())) } } : {}),
             ...(doneOn ? { reply_markup: { inline_keyboard: doneKeyboard(doneLabel as string) } } : {}),
+            ...(choicesOn ? { reply_markup: { inline_keyboard: choicesKeyboard(choices as string[]) } } : {}),
             ...(queueKb ? { reply_markup: queueKb } : {}),
           }
 
@@ -1526,7 +1536,8 @@ mcp.setRequestHandler(CallToolRequestSchema, async req => {
             : `sent ${sentIds.length} parts (ids: ${sentIds.join(', ')})`
         const yesNoNote = yesNo ? (yesNoOn ? SUFFIX_ON : !yesNoHere ? SUFFIX_NOT_HERE : SUFFIX_OFF) : ''
         const doneNote = doneLabel != null ? (doneOn ? SUFFIX_DONE_ON : !doneHere ? SUFFIX_DONE_NOT_HERE : SUFFIX_DONE_OFF) : ''
-        return { content: [{ type: 'text', text: result + voiceNote + yesNoNote + doneNote }] }
+        const choicesNote = choices != null ? (choicesOn ? SUFFIX_BUTTONS_ON : !choicesHere ? SUFFIX_BUTTONS_NOT_HERE : SUFFIX_BUTTONS_OFF) : ''
+        return { content: [{ type: 'text', text: result + voiceNote + yesNoNote + doneNote + choicesNote }] }
       }
       case 'react': {
         assertAllowedChat(args.chat_id as string)
@@ -1682,7 +1693,7 @@ setInterval(() => {
 bot.on('callback_query:data', async ctx => {
   const data = ctx.callbackQuery.data
 
-  // «Да / Нет» and «Готово» press (D-890, yes-no.ts): the owner or a co-owner, in their own DM or a group of the
+  // «Да / Нет», «Готово» and option press (D-890, yes-no.ts): the owner or a co-owner, in their own DM or a group of the
   // access list that lets them in (D-1049, pressCounts); a reaction
   // envelope with via="button" (👍 / 👎 / ✅). Never the secretary or the signed approval channel.
   const yesNoHandled = await handleYesNoPress(

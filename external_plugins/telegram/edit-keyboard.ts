@@ -13,7 +13,7 @@
 // itself all keep the memory current with no code at their call sites. Business (secretary) messages are skipped:
 // their chat ids are the owner's personal chats, not the bot's, and edit_message never edits them.
 // Only the reply tool's own keyboards are remembered (review F1): every button's callback_data must be a yes_no /
-// done_button / answered-mark value (yes-no.ts parseYesNoData) or a checklist item (checklist.ts parseCallbackData).
+// buttons / done_button / answered-mark value (yes-no.ts parseYesNoData) or a checklist item (checklist.ts parseCallbackData).
 // Any other inline keyboard — today the permission request's See more / Allow / Deny — is not remembered, so an
 // edit of such a message is exactly as before this feature (the buttons are dropped).
 // The feeder never throws: a failure inside it is one stderr line, the call's result is returned unchanged.
@@ -47,7 +47,7 @@ export function inlineKeyboardOf(m: unknown): InlineKeyboard | undefined {
   return Array.isArray(kb) ? (kb as InlineKeyboard) : undefined
 }
 
-/** True when every button is one the reply tool itself attaches (yes_no, done_button, answered mark, checklist). */
+/** True when every button is one the reply tool itself attaches (yes_no, buttons, done_button, answered mark, checklist). */
 export function isOwnKeyboard(kb: InlineKeyboard): boolean {
   const buttons = kb.flat()
   return buttons.length > 0 && buttons.every(b => {

@@ -77,6 +77,7 @@ describe('only the reply tool\'s own keyboards are remembered (review F1)', () =
       [[{ text: 'Да', callback_data: 'yn:y' }, { text: 'Нет', callback_data: 'yn:n' }]],
       KB,
       [[{ text: '✅ Готово', callback_data: 'yn:x' }]],
+      [[{ text: 'A', callback_data: 'yn:1' }], [{ text: 'B', callback_data: 'yn:8' }]],
       [[{ text: '☐ a', callback_data: 'chk:0' }], [{ text: '☑ b', callback_data: 'chk:1' }]],
     ]
     for (const [i, kb] of own.entries()) {
