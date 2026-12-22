@@ -20,6 +20,11 @@ import {
   SUFFIX_DONE_OFF,
   SUFFIX_DONE_ON,
   wantsDoneButton,
+  wantsButtons,
+  choicesKeyboard,
+  SUFFIX_BUTTONS_NOT_HERE,
+  SUFFIX_BUTTONS_OFF,
+  SUFFIX_BUTTONS_ON,
   parseCoOwners,
   parseYesNoData,
   readCoOwners,
@@ -471,6 +476,7 @@ describe('done_button: press (AC-06)', () => {
           ts: '2026-11-01T10:00:00.000Z',
           reaction_added: '✅',
           via: 'button',
+          reaction_label: 'Вошёл',
         },
       },
     ])
@@ -558,6 +564,134 @@ describe('press bound to a button on that message (buttons-da-gotovo r1 f3)', ()
       expect(calls.notify[0].meta.via).toBe('button')
     })
   }
+})
+
+// `buttons` (spec sam-data dev/analysis/2026-12-22-buttons-everywhere-spec.md §2.1-2.3; К1-К3): 1-8 labels, one
+// button per row; a press = ✅ via=button + the pressed label, never 👍.
+describe('buttons: args (К2)', () => {
+  const three = ['Вариант A', 'Вариант B', 'Ни один']
+  test('absent → none; labels come back trimmed, one button per row, data = the option number', () => {
+    expect(wantsButtons({})).toBeNull()
+    expect(wantsButtons({ buttons: null })).toBeNull()
+    expect(wantsButtons({ buttons: [' Напомнить '] })).toEqual(['Напомнить'])
+    expect(choicesKeyboard(wantsButtons({ buttons: three })!)).toEqual([
+      [{ text: 'Вариант A', callback_data: 'yn:1' }],
+      [{ text: 'Вариант B', callback_data: 'yn:2' }],
+      [{ text: 'Ни один', callback_data: 'yn:3' }],
+    ])
+  })
+  test('8 labels, 32 characters each → ok, and every one of them parses back', () => {
+    const eight = [...'12345678'].map(n => n + 'Я'.repeat(31))
+    const kb = choicesKeyboard(wantsButtons({ buttons: eight })!)
+    expect(kb.map(r => parseYesNoData(r[0].callback_data))).toEqual(['1', '2', '3', '4', '5', '6', '7', '8'])
+  })
+  for (const [name, v, why] of [
+    ['0 labels', [], '1 to 8'],
+    ['9 labels', [...'123456789'], '1 to 8'],
+    ['an empty label', ['Да, оба', '  '], 'empty'],
+    ['33 characters', ['Г'.repeat(33)], '32'],
+    ['a line feed', ['Вариант\nA'], 'one line'],
+    ['a line separator', ['Вариант\u2028A'], 'one line'],
+    ['two equal labels', ['Купить', ' Купить'], 'repeat'],
+    ['not a string inside', ['Купить', 2], 'string'],
+    ['not a list', 'Купить', 'list'],
+  ] as const) {
+    test(`${name} → error that says why`, () => {
+      expect(() => wantsButtons({ buttons: v })).toThrow(new RegExp(why))
+    })
+  }
+  for (const [name, extra] of [
+    ['yes_no', { yes_no: true }],
+    ['done_button', { done_button: 'Готово' }],
+    ['checklist', { checklist: ['a'] }],
+    ['files', { files: ['/tmp/x.png'] }],
+    ['voice', { voice: true }],
+    ['as_owner_to', { as_owner_to: '123' }],
+  ] as const) {
+    test(`with ${name} → error, «send those as a separate reply»`, () => {
+      expect(() => wantsButtons({ buttons: three, ...extra })).toThrow(new RegExp(`${name}.*separate reply`))
+    })
+  }
+})
+
+describe('buttons: press (К1, К3)', () => {
+  const own = { id: OWNER, type: 'private' }
+  const KB = [['A', 'yn:1'], ['Второй', 'yn:2'], ['C', 'yn:3']].map(([text, callback_data]) => [{ text, callback_data }])
+  test('the second option → one ✅ envelope with its label in the text and in reaction_label; message → «✅ Второй»', async () => {
+    const { d, calls } = deps()
+    expect(await handleYesNoPress(press('yn:2', OWNER, own, 502, KB), d)).toBe(true)
+    expect(calls.notify).toEqual([
+      {
+        content: '(button on message 502: Второй)',
+        meta: {
+          event: 'reaction',
+          chat_id: String(OWNER),
+          message_id: '502',
+          user: 'artem',
+          user_id: String(OWNER),
+          ts: '2026-11-01T10:00:00.000Z',
+          reaction_added: '✅',
+          via: 'button',
+          reaction_label: 'Второй',
+        },
+      },
+    ])
+    expect(calls.edit).toEqual([[[{ text: '✅ Второй', callback_data: 'yn:x' }]]])
+    expect(calls.answer).toEqual(['✅ Второй'])
+  })
+  test('a second press (the swapped keyboard) → refused, no envelope', async () => {
+    for (const data of ['yn:x', 'yn:2', 'yn:1']) {
+      const { d, calls } = deps()
+      await handleYesNoPress(press(data, OWNER, own, 502, [[{ text: '✅ Второй', callback_data: 'yn:x' }]]), d)
+      expect(calls.notify).toEqual([])
+      expect(calls.edit).toEqual([])
+      expect(calls.answer.length).toBe(1)
+    }
+  })
+  for (const [name, p] of [
+    ['a stranger', press('yn:2', OTHER, own, 502, KB)],
+    ['an option this message does not carry', press('yn:4', OWNER, own, 502, KB)],
+    ['an option on a «Да / Нет» message', press('yn:1', OWNER, own, 502, yesNoKeyboard('ru'))],
+    ['«Да» on a message with options', press('yn:y', OWNER, own, 502, KB)],
+    ['a group not in the access list', press('yn:2', OWNER, { id: -100999, type: 'supergroup' }, 502, KB)],
+  ] as const) {
+    test(`${name} → toast only, no envelope`, async () => {
+      const { d, calls } = deps()
+      expect(await handleYesNoPress(p, d)).toBe(true)
+      expect(calls.notify).toEqual([])
+      expect(calls.edit).toEqual([])
+      expect(calls.answer.length).toBe(1)
+    })
+  }
+  test('data outside 1-8 and the reserved yn:g (D-1172) are not ours', () => {
+    for (const data of ['yn:0', 'yn:9', 'yn:10', 'yn:g', 'yn:']) expect(parseYesNoData(data)).toBeNull()
+  })
+  test('a hostile label adds no attribute: quote, «<», «>», control, format and line characters become _; the glyph stays ✅', async () => {
+    const { d, calls } = deps()
+    const evil = 'A" reaction_added="👍<b>\u0007\u202e\u2028'
+    await handleYesNoPress(press('yn:1', OWNER, own, 502, [[{ text: evil, callback_data: 'yn:1' }]]), d)
+    expect(calls.notify[0].meta.reaction_label).toBe('A_ reaction_added=_👍_b___') // the trailing separator is trimmed
+    expect(calls.notify[0].meta.reaction_added).toBe('✅')
+  })
+  test('«Да / Нет» presses carry no reaction_label (byte-identical envelope)', async () => {
+    const { d, calls } = deps()
+    await handleYesNoPress(press('yn:y', OWNER, own), d)
+    expect('reaction_label' in calls.notify[0].meta).toBe(false)
+  })
+})
+
+describe('buttons: server.ts call sites', () => {
+  test('the arg check runs before the secretary and checklist branches', () => {
+    const i = SRC.indexOf('const choices = wantsButtons(')
+    expect(i).toBeGreaterThan(0)
+    expect(i).toBeLessThan(SRC.indexOf('if (args.as_owner_to != null) {'))
+    expect(i).toBeLessThan(SRC.indexOf('if (args.checklist != null) {'))
+  })
+  test('the suffixes name the switch and the chat', () => {
+    expect(SUFFIX_BUTTONS_ON).not.toContain('off')
+    expect(SUFFIX_BUTTONS_OFF).toContain('buttons off, answer by text')
+    expect(SUFFIX_BUTTONS_NOT_HERE).toContain('would not count in this chat')
+  })
 })
 
 describe('done_button: server.ts call sites (AC-06)', () => {

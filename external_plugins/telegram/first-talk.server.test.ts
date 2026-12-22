@@ -9,6 +9,7 @@ import { appendFileSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileS
 import { join } from 'path'
 import { DATA_NAME, logPathOf } from './first-talk'
 import { OWNER, fakeInstall, until, type Made } from './first-talk.fake'
+import { coreDirOf } from './yes-no'
 
 const t = (s: string) => ({ en: s, ru: s, id: s })
 const DATA = {
@@ -107,8 +108,8 @@ require('node-fetch').default = fake
       appendFileSync(updates, JSON.stringify({ update_id: n, message: { message_id: n, date: Math.floor(Date.now() / 1000), chat: { id: from, type: 'private' }, from: { id: from, is_bot: false, first_name: 'Maya' }, ...extra } }) + '\n')
       return String(n)
     },
-    press: (data: string, messageId: number, from: number = Number(OWNER)) =>
-      appendFileSync(updates, JSON.stringify({ update_id: id++, callback_query: { id: 'c', chat_instance: 'i', data, from: { id: from, is_bot: false, first_name: 'x' }, message: { message_id: messageId, date: 1, chat: { id: from, type: 'private' }, text: 'q' } } }) + '\n'),
+    press: (data: string, messageId: number, from: number = Number(OWNER), reply_markup?: unknown) =>
+      appendFileSync(updates, JSON.stringify({ update_id: id++, callback_query: { id: 'c', chat_instance: 'i', data, from: { id: from, is_bot: false, first_name: 'x' }, message: { message_id: messageId, date: 1, chat: { id: from, type: 'private' }, text: 'q', reply_markup } } }) + '\n'),
     calls: () => readFileSync(callsLog, 'utf8').split('\n').filter(Boolean).map(l => JSON.parse(l)),
     sent: () => readFileSync(callsLog, 'utf8').split('\n').filter(Boolean).map(l => JSON.parse(l)).filter(c => c.method === 'sendMessage' && !c.reply_markup?.remove_keyboard && existsSync(allowed)),
     wakes: () => out.filter(m => m.method === 'notifications/claude/channel').map(m => m.params),
@@ -200,6 +201,35 @@ describe('a new install without a token', () => {
     expect(s.wakes()[0].meta.first_talk_answers).toContain(`S6: his own task (msg ${id})`)
     await new Promise(r => setTimeout(r, 200))
     expect(s.wakes().length).toBe(1)
+  }, 20000)
+
+  test("the agent's own `buttons` inside the script: each press goes to its own reader, the open question stays", async () => {
+    const s = start({ token: true })
+    s.allow()
+    await until(() => s.sent().length === 1, 5000)
+    s.press('ft:S1:skip', 900)
+    await until(() => s.sent().length === 3)
+    s.say({ text: 'why do you ask?' })
+    await until(() => s.wakes().length === 1)
+    mkdirSync(join(coreDirOf(s.home), 'tools'), { recursive: true })
+    writeFileSync(join(coreDirOf(s.home), 'tools', 'sam_data.py'), "print('true')\n") // the switch `yes-no-buttons` is on
+    const r = await s.rpc('tools/call', { name: 'reply', arguments: { chat_id: OWNER, text: 'Which one?', buttons: ['Alpha', 'Beta'] } })
+    expect(r.result.content[0].text).toContain('+buttons')
+    await until(() => s.sent().length === 5, 5000) // his buttons, then the plugin's question again
+    const mine = s.sent()[3]
+    expect(mine.reply_markup).toEqual({ inline_keyboard: [[{ text: 'Alpha', callback_data: 'yn:1' }], [{ text: 'Beta', callback_data: 'yn:2' }]] })
+    expect(s.sent()[4].text).toBe('Where?')
+
+    s.press('yn:2', 903, Number(OWNER), mine.reply_markup)
+    await until(() => s.wakes().length === 2)
+    expect(s.wakes()[1].meta).toMatchObject({ event: 'reaction', reaction_added: '✅', via: 'button', reaction_label: 'Beta' })
+    expect(s.sent().length).toBe(5) // the press moved nothing in the script
+
+    s.say({ location: { latitude: 1, longitude: 2 } })
+    await until(() => s.sent().length === 6)
+    s.press('ft:S6:rent', 905)
+    await until(() => s.wakes().length === 3)
+    expect(s.wakes()[2].meta).toMatchObject({ event: 'first_talk', first_talk: 'done' })
   }, 20000)
 
   test('stdin closed while waiting → a clean exit', async () => {

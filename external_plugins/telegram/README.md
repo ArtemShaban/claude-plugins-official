@@ -108,14 +108,26 @@ signed approval channel. Core's 👍 check (`tools/owner_approval.py`) refuses a
 `via` by default (Telegram access, door teardown); only `admin invite-mint` opts in, where
 «Да» counts as his 👍 and a later «Нет» revokes it. Code: `yes-no.ts`.
 
+### Choice buttons
+
+`reply` with `buttons: ["<label>", …]` puts 1-8 buttons, one per row, under a question or an
+offer: the possible answers; each label is one line, at most 32 characters, no two equal. Same
+switch and press rules as «Да / Нет»; off, or no press could count there → plain text, and the
+result says so. Refused together with `yes_no`, `done_button`, `checklist`, `files`, `voice`,
+`as_owner_to`. A press arrives as the same reaction envelope with `reaction_added` ✅,
+`via="button"` and the pressed label — in the text and in `reaction_label` (quotes, `<`, `>`,
+control and format characters become `_`) — and the message keeps one inert «✅ <label>».
+A choice is never a «yes» where a rule needs one: ✅ is read by no approval check. The callback
+data is the option's number (`yn:1` … `yn:8`), so `buttons.log` holds no label.
+
 ### «Готово» button
 
 `reply` with `done_button: "<label>"` puts one button under a message that asks the person
 to do something with their own hands — «Готово», or a label that fits the task («Вошёл»,
 «Оплатил»); one line, at most 32 characters. Same switch (`yes-no-buttons`) and the same
 press rules as «Да / Нет»; off → plain text, the result says «button off, answer by text».
-Refused together with `yes_no`, `checklist`, `files`, `voice`, `as_owner_to`. A press
-arrives as the same reaction envelope with `reaction_added` ✅ and `via="button"` — never
+Refused together with `yes_no`, `buttons`, `checklist`, `files`, `voice`, `as_owner_to`. A press
+arrives as the same reaction envelope with `reaction_added` ✅, `via="button"` and the label in `reaction_label` — never
 👍, so «done» can never pass as «yes» — and the button turns into an inert «✅ <label>».
 ✅ is not a reaction a person can set by hand (Bot API `ReactionTypeEmoji` list).
 

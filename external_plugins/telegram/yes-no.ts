@@ -22,6 +22,12 @@
 // same press rules. Its press arrives as the same envelope with ✅ (never 👍/👎) + via="button",
 // so «сделал» can never pass as «да»: no approval rail reads ✅.
 //
+// Choice (spec sam-data dev/analysis/2026-12-22-buttons-everywhere-spec.md §2.1-2.3): the reply tool's
+// `buttons: ["<label>", …]` puts 1-8 buttons, one per row, under a question or an offer — the many-label form of
+// «Готово»: same switch, same press rules, same ✅ envelope. The data is the option's number (yn:1 … yn:8), never its
+// text; the label comes back from the message itself. Both kinds also carry the pressed label as `reaction_label`.
+// `yn:g` stays free: it is kept for D-1172.
+//
 // Pure + injected effects (no grammy import), so it is unit-testable.
 
 import { spawnSync } from 'child_process'
@@ -30,6 +36,7 @@ import { join } from 'path'
 import { LOCK_DIR } from './access-lock'
 import { type GroupGatePolicy, groupReactionAllowed } from './group-access'
 import { createStateLineWriter } from './state-line'
+import { safeAttr } from './tg-archive'
 import { type UiLang, captions } from './ui-lang'
 
 export const YES_NO_SWITCH = 'yes-no-buttons'
@@ -39,8 +46,10 @@ export const ANSWERED = 'yn:x'
 export const DONE = 'yn:d'
 export const DONE_LABEL_MAX = 32 // our cap, in characters (code points)
 export const DONE_MARK = '✅'
+export const BUTTONS_MAX = 8
 
-export type Choice = 'y' | 'n' | 'd'
+export type Option = '1' | '2' | '3' | '4' | '5' | '6' | '7' | '8' // a `buttons` option: its number in the list
+export type Choice = 'y' | 'n' | 'd' | Option
 export type Button = { text: string; callback_data: string }
 
 /** Core lives next to sam-data on every install (tools/start-sam.sh, the container image). */
@@ -109,55 +118,76 @@ export function yesNoButtonsOn(home: string, coreDir: string = coreDirOf(home), 
   return settingOn(YES_NO_SWITCH, home, coreDir, 'buttons off, plain text', deps)
 }
 
-/** Validates the reply args. Returns true when buttons were asked for. Throws on a forbidden combination. */
-export function wantsYesNo(args: {
+type ButtonArgs = {
   yes_no?: unknown
+  done_button?: unknown
+  buttons?: unknown
   checklist?: unknown
   files?: unknown[]
   voice?: unknown
   as_owner_to?: unknown
-}): boolean {
-  if (args.yes_no == null || args.yes_no === false) return false
-  if (args.yes_no !== true) throw new Error('yes_no must be a boolean')
-  const clash: string[] = []
+}
+
+/** Throws when `param` comes with an argument it cannot share a message with (`clash` = the button kinds found by the caller). */
+function refuseClash(param: string, args: ButtonArgs, clash: string[]): void {
   if (Array.isArray(args.checklist) ? args.checklist.length > 0 : args.checklist != null) clash.push('checklist')
   if ((args.files ?? []).length > 0) clash.push('files')
   if (args.voice === true) clash.push('voice')
   if (args.as_owner_to != null) clash.push('as_owner_to (secretary)')
-  if (clash.length) throw new Error(`yes_no cannot be combined with ${clash.join(', ')} — send those as a separate reply`)
+  if (clash.length) throw new Error(`${param} cannot be combined with ${clash.join(', ')} — send those as a separate reply`)
+}
+
+/** One button label of the reply tool, trimmed: a string, one line, not empty, at most DONE_LABEL_MAX characters. */
+function buttonLabel(param: string, v: unknown): string {
+  if (typeof v !== 'string') throw new Error(`${param} must be a string (the button label)`)
+  // One line: no control character (C0, DEL, C1 — incl. CR, LF, VT, FF, NEL) and no line / paragraph separator.
+  if (/[\p{Cc}\p{Zl}\p{Zp}]/u.test(v)) throw new Error(`${param} must be one line (no control or line-separator characters)`)
+  const label = v.trim()
+  if (label === '') throw new Error(`${param} must not be empty`)
+  if ([...label].length > DONE_LABEL_MAX) throw new Error(`${param} must be at most ${DONE_LABEL_MAX} characters`)
+  return label
+}
+
+/** Validates the reply args. Returns true when buttons were asked for. Throws on a forbidden combination. */
+export function wantsYesNo(args: ButtonArgs): boolean {
+  if (args.yes_no == null || args.yes_no === false) return false
+  if (args.yes_no !== true) throw new Error('yes_no must be a boolean')
+  refuseClash('yes_no', args, [])
   return true
 }
 
 /** Validates the reply args for the «Готово» button. Returns its label, or null when not asked for.
  * Throws on a bad label or a forbidden combination (the same five as yes_no, plus yes_no itself). */
-export function wantsDoneButton(args: {
-  done_button?: unknown
-  yes_no?: unknown
-  checklist?: unknown
-  files?: unknown[]
-  voice?: unknown
-  as_owner_to?: unknown
-}): string | null {
+export function wantsDoneButton(args: ButtonArgs): string | null {
   if (args.done_button == null) return null
-  if (typeof args.done_button !== 'string') throw new Error('done_button must be a string (the button label)')
-  // One line: no control character (C0, DEL, C1 — incl. CR, LF, VT, FF, NEL) and no line / paragraph separator.
-  if (/[\p{Cc}\p{Zl}\p{Zp}]/u.test(args.done_button)) throw new Error('done_button must be one line (no control or line-separator characters)')
-  const label = args.done_button.trim()
-  if (label === '') throw new Error('done_button must not be empty')
-  if ([...label].length > DONE_LABEL_MAX) throw new Error(`done_button must be at most ${DONE_LABEL_MAX} characters`)
+  const label = buttonLabel('done_button', args.done_button)
+  refuseClash('done_button', args, args.yes_no != null && args.yes_no !== false ? ['yes_no'] : [])
+  return label
+}
+
+/** Validates the reply args for `buttons`. Returns the labels in order, or null when not asked for. Throws on a bad
+ * list or label and on a forbidden combination (the same five as yes_no, plus the two other button kinds). */
+export function wantsButtons(args: ButtonArgs): string[] | null {
+  if (args.buttons == null) return null
+  if (!Array.isArray(args.buttons)) throw new Error('buttons must be a list of button labels')
+  if (args.buttons.length < 1 || args.buttons.length > BUTTONS_MAX) throw new Error(`buttons takes 1 to ${BUTTONS_MAX} labels, got ${args.buttons.length}`)
+  const labels = args.buttons.map((v, i) => buttonLabel(`buttons[${i}]`, v))
+  if (new Set(labels).size !== labels.length) throw new Error('buttons must not repeat a label')
   const clash: string[] = []
   if (args.yes_no != null && args.yes_no !== false) clash.push('yes_no')
-  if (Array.isArray(args.checklist) ? args.checklist.length > 0 : args.checklist != null) clash.push('checklist')
-  if ((args.files ?? []).length > 0) clash.push('files')
-  if (args.voice === true) clash.push('voice')
-  if (args.as_owner_to != null) clash.push('as_owner_to (secretary)')
-  if (clash.length) throw new Error(`done_button cannot be combined with ${clash.join(', ')} — send those as a separate reply`)
-  return label
+  if (args.done_button != null) clash.push('done_button')
+  refuseClash('buttons', args, clash)
+  return labels
 }
 
 /** One row, one button: the label (e.g. «Готово», «Вошёл»). */
 export function doneKeyboard(label: string): Button[][] {
   return [[{ text: label, callback_data: DONE }]]
+}
+
+/** One button per row, the data = its number: `yn:1` … `yn:8`. */
+export function choicesKeyboard(labels: readonly string[]): Button[][] {
+  return labels.map((text, i) => [{ text, callback_data: `yn:${i + 1}` }])
 }
 
 /** One row, two columns: «Да» «Нет» — captions in the person's language (ui-lang.ts); data unchanged. */
@@ -166,18 +196,18 @@ export function yesNoKeyboard(lang: UiLang): Button[][] {
   return [[{ text: c.yes, callback_data: YES }, { text: c.no, callback_data: NO }]]
 }
 
-/** After a press: one inert button showing the choice (for «Готово»: «✅ <label>»), in the person's language. */
+/** After a press: one inert button showing the choice (for «Готово» and an option: «✅ <label>»), in the person's language. */
 export function answeredKeyboard(choice: Choice, lang: UiLang, doneLabel: string = captions(lang).done): Button[][] {
   const c = captions(lang)
   const text = choice === 'y' ? `✅ ${c.yes}` : choice === 'n' ? `❌ ${c.no}` : `${DONE_MARK} ${doneLabel}`
   return [[{ text, callback_data: ANSWERED }]]
 }
 
-/** The pressed «Готово» button's label, as Telegram returns it with the message; absent → the language's «done». */
-export function doneLabelOf(m: PressInput['message'], lang: UiLang): string {
+/** The label of the pressed button (`data`), as Telegram returns it with the message; absent → the language's «done». */
+export function pressedLabelOf(m: PressInput['message'], data: string, lang: UiLang): string {
   for (const row of m?.reply_markup?.inline_keyboard ?? []) {
     for (const b of row) {
-      if (b.callback_data === DONE && typeof b.text === 'string' && b.text.trim() !== '') return b.text.trim()
+      if (b.callback_data === data && typeof b.text === 'string' && b.text.trim() !== '') return b.text.trim()
     }
   }
   return captions(lang).done
@@ -188,6 +218,7 @@ export function parseYesNoData(data: string): Choice | 'x' | null {
   if (data === NO) return 'n'
   if (data === DONE) return 'd'
   if (data === ANSWERED) return 'x'
+  if (/^yn:[1-8]$/.test(data)) return data.slice(3) as Option
   return null
 }
 
@@ -195,6 +226,11 @@ export const SUFFIX_ON = ' +yes/no buttons'
 export const SUFFIX_OFF = ' — yes/no buttons are off on this install; the answer comes by 👍/👎 or text'
 export const SUFFIX_DONE_ON = ' +done button'
 export const SUFFIX_DONE_OFF = ' — button off, answer by text'
+export const SUFFIX_BUTTONS_ON = ' +buttons'
+// The labels are nowhere on the screen then: a text that only asks «which?» leaves the person without the options.
+const BY_TEXT = 'answer by text; if the message does not name the options, send them'
+export const SUFFIX_BUTTONS_OFF = ` — buttons off, ${BY_TEXT}`
+export const SUFFIX_BUTTONS_NOT_HERE = ` — no buttons: a press would not count in this chat, ${BY_TEXT}`
 export const SUFFIX_NOT_HERE = ' — no yes/no buttons: a press would not count in this chat; the answer comes by 👍/👎 or text'
 export const SUFFIX_DONE_NOT_HERE = ' — no button: a press would not count in this chat, answer by text'
 
@@ -227,7 +263,7 @@ export function buttonsCanCount(
   return false
 }
 
-// ── buttons.log: one line per «Да / Нет» / «Готово» callback (spec §5) ─────────────────────────
+// ── buttons.log: one line per «Да / Нет» / «Готово» / option callback (spec §5; an option — its number, not its label) ─────────────────────────
 // Never message text, a username, a token, or the id of a presser who is not the owner / a co-owner.
 export const BUTTONS_LOG = 'buttons.log'
 export type PressOutcome =
@@ -264,7 +300,7 @@ export function formatButtonLine(tsMs: number, pid: number, f: ButtonLineFields)
   const idOk = f.chatId != null && /^-?[0-9]{1,20}$/.test(f.chatId) && !(chat === 'private' && f.who === 'other')
   const chatId = idOk ? f.chatId : '-'
   const msg = f.msg != null && Number.isInteger(f.msg) && f.msg >= 0 ? String(f.msg) : '-'
-  const data = /^yn:[ynxd]$/.test(f.data) ? f.data : '-'
+  const data = /^yn:[ynxd1-8]$/.test(f.data) ? f.data : '-'
   const res = (v: string) => (/^(ok|failed:[A-Za-z0-9_]{1,48})$/.test(v) ? v : 'failed:error')
   return (
     `${new Date(tsMs).toISOString()} pid=${pid} chat=${chat} chat_id=${chatId} topic=${f.topic ? 'y' : 'n'}` +
@@ -434,9 +470,9 @@ async function pressBody(p: PressInput, d: PressDeps, choice: Choice | 'x', line
   }
   line.outcome = 'accepted'
   // The envelope label stays «Да» / «Нет» in every language (byte-identical for the session's readers);
-  // only the «done» label is the button's own text, as before.
-  const doneLabel = choice === 'd' ? doneLabelOf(m, d.lang) : ''
-  const label = choice === 'y' ? 'Да' : choice === 'n' ? 'Нет' : doneLabel
+  // «done» and an option carry the button's own text, in `reaction_label` too (safeAttr: it can never add an attribute).
+  const ownLabel = choice === 'y' || choice === 'n' ? undefined : pressedLabelOf(m, p.data, d.lang)
+  const label = choice === 'y' ? 'Да' : choice === 'n' ? 'Нет' : ownLabel
   const message_id = String(m.message_id)
   await d
     .notify({
@@ -450,6 +486,7 @@ async function pressBody(p: PressInput, d: PressDeps, choice: Choice | 'x', line
         ts: d.now().toISOString(),
         reaction_added: choice === 'y' ? '👍' : choice === 'n' ? '👎' : DONE_MARK,
         via: 'button',
+        ...(ownLabel != null ? { reaction_label: safeAttr(ownLabel) as string } : {}),
       },
     })
     .catch(err => {
@@ -457,7 +494,7 @@ async function pressBody(p: PressInput, d: PressDeps, choice: Choice | 'x', line
       d.logError(`telegram channel: failed to deliver yes/no press to Claude: ${err}`)
     })
   // The keyboard swap is cosmetic; its failure never blocks the event above.
-  const answered = answeredKeyboard(choice, d.lang, doneLabel || undefined)
+  const answered = answeredKeyboard(choice, d.lang, ownLabel)
   await d.editMarkup(answered).catch(err => {
     line.edit = `failed:${failureClass(err)}`
     d.logError(`telegram channel: yes/no keyboard edit failed: ${err}`)
