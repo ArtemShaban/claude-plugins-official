@@ -119,6 +119,29 @@ arrives as the same reaction envelope with `reaction_added` ✅ and `via="button
 👍, so «done» can never pass as «yes» — and the button turns into an inert «✅ <label>».
 ✅ is not a reaction a person can set by hand (Bot API `ReactionTypeEmoji` list).
 
+## First talk of a new install (this fork)
+
+`first-talk.ts` sends the first conversation of a **new** install itself — greeting, tips, a few questions with real
+buttons, ticks and a location request, the first task — from one data file of core,
+`.claude/skills/user-onboarding/first-talk.json` (texts in three languages, labels, rows, order). The session is not woken
+for an answer the script understands; it gets one hand-over at the end.
+
+- **Who gets it:** the data file is there, the script is not finished, and the owner has never talked to this bot (no line
+  of either side in his private chat's archive, no `memory/cards/user-profile.md`). Everybody else: nothing of it runs.
+  Only the install owner in his private chat can move it.
+- **Without a token** such an install does not exit: the MCP side answers, `bot.pid` is written, the token file is re-read
+  four times a second and polling starts when the token is there. Any other install without a token exits as before.
+- **Greeting:** the bot tries a harmless call (`sendChatAction`) every second (after 10 min every 10 s, up to 24 h) and
+  greets when Telegram first lets it write. `/start` is never an answer and never makes a second greeting.
+- **To the session:** `first_talk_step="<screen>"` on a message the script could not take (a question, a photo, a long
+  text) — after the agent's `reply` the open question is asked once more; `first_talk="done"` — the hand-over: an event
+  (`event="first_talk"`), or, when he named his own task, the attributes `first_talk_answers` and `first_talk_state` on
+  that very message.
+- **State:** sam-data `state/onboarding/first-talk.json` (step, keys, message ids; no texts). To play it again on a test
+  install: write `{"version":1,"step":"S1"}` there and reconnect the plugin. To switch it off everywhere: remove the data file.
+- **Log:** `first-talk.log` beside the other logs — time, step, event, ms, error class.
+- **See all screens in seconds, no bot:** `bun first-talk.replay.ts <core>/.claude/skills/user-onboarding [en|ru|id] [--json]`.
+
 ## Photos
 
 Inbound photos are downloaded to `~/.claude/channels/telegram/inbox/` and the

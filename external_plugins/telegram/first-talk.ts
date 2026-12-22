@@ -1,0 +1,772 @@
+/**
+ * The first conversation of a NEW install, sent by the plugin itself (spec sam-data
+ * dev/analysis/2026-12-22-onboarding-v5-live-fix-spec.md §2 A, owner tg 61683): screens S1–S6a from ONE data file of
+ * core (`.claude/skills/user-onboarding/first-talk.json` — texts, labels, rows, order), at once, in a fixed order, with
+ * real buttons. After it the session gets ONE hand-over and the agent goes on (skill user-onboarding).
+ *
+ * Who gets it: only an install whose owner has never talked to it (isNew below) or whose script is not finished yet.
+ * Everybody else: `active()` is false from the first line and nothing here runs.
+ * Only the install owner, only in his private chat: anyone else's press, text or location changes nothing.
+ *
+ * State: sam-data state/onboarding/first-talk.json — step, chosen keys, message ids; never his texts (they are in the
+ * chat archive under those ids). A restart goes on from it. Test reset: write {"version":1,"step":"S1"} there.
+ * Log: STATE_DIR/first-talk.log — time, step, event, ms, error class; no texts, names or places.
+ * Never throws into the channel: a broken data file or state = off + one log line, the agent leads as before.
+ */
+import { existsSync, mkdirSync, readFileSync, readdirSync, renameSync, statSync, writeFileSync } from 'fs'
+import { dirname, join } from 'path'
+import { GrammyError, InputFile, type Api } from 'grammy'
+import type { InlineKeyboardMarkup, ReplyKeyboardMarkup } from 'grammy/types'
+import { errorClassOf } from './chat-store'
+import { createStateLineWriter } from './state-line'
+import { archiveChatDir, archiveRoot, safeAttr } from './tg-archive'
+import { clipUtf16 } from './text-clip'
+import { uiLangOf, type UiLang } from './ui-lang'
+import { samDataDir } from './voice-delivery'
+import { coreDirOf } from './yes-no'
+
+// ── the data file ────────────────────────────────────────────────────────
+
+type Texts = Record<UiLang, string>
+export type TalkButton = {
+  /** 'telegram-name' = his first name from Telegram; no name → the button is left out. */
+  label: Texts | 'telegram-name'
+  /** The answer comes as his next message; this text is the toast of the press. */
+  type?: Texts
+  location?: true
+  /** What the example task needs before it can start. */
+  needs?: string
+  /** Sent after the press; the script ends here. */
+  closing?: Texts
+}
+export type TalkScreen = {
+  when?: { screen?: string; is?: string; not?: string; needs?: string }
+  progress?: number
+  picture?: Texts
+  messages: Texts[]
+  /** The question alone, for a repeat; none → the last message. */
+  again?: Texts
+  typed?: 'name' | 'place' | 'task'
+  keyboard?: 'under-the-field'
+  tick?: { all: string; next: string }
+  rows?: string[][]
+  buttons?: Record<string, TalkButton>
+}
+export type TalkData = {
+  version: number
+  order: string[]
+  progress: { filled: string; empty: string; of: number; label: Texts }
+  screens: Record<string, TalkScreen>
+  words: { not_an_answer: string[]; pause: string[]; lead_in: string[]; task_starts: string[] }
+}
+
+const LANGS: UiLang[] = ['en', 'ru', 'id']
+export const SKILL_REL = join('.claude', 'skills', 'user-onboarding')
+export const DATA_NAME = 'first-talk.json'
+
+/** Reads and checks the data file. Throws with a fixed reason — the caller turns the script off with one line. */
+export function loadTalkData(file: string): TalkData {
+  const d = JSON.parse(readFileSync(file, 'utf8')) as TalkData
+  const texts = (t: unknown, where: string): void => {
+    for (const l of LANGS) {
+      const v = (t as Record<string, unknown> | null)?.[l]
+      if (typeof v !== 'string' || !v) throw new Error(`no ${l} text: ${where}`)
+    }
+  }
+  if (d.version !== 1) throw new Error('unknown version')
+  if (!Array.isArray(d.order) || !d.order.length) throw new Error('no order')
+  texts(d.progress?.label, 'progress')
+  for (const id of d.order) {
+    const s = d.screens?.[id]
+    if (!s || !Array.isArray(s.messages) || !s.messages.length) throw new Error(`no screen ${id}`)
+    s.messages.forEach((m, i) => texts(m, `${id} message ${i + 1}`))
+    for (const opt of [s.again, s.picture]) if (opt) texts(opt, id)
+    for (const key of (s.rows ?? []).flat()) {
+      const b = s.buttons?.[key]
+      if (!b) throw new Error(`no button ${id}.${key}`)
+      if (b.label !== 'telegram-name') texts(b.label, `${id}.${key}`)
+      if (b.type) texts(b.type, `${id}.${key}`)
+      if (b.closing) texts(b.closing, `${id}.${key}`)
+      if (Buffer.byteLength(pressData(id, key)) > 64) throw new Error(`press data too long: ${id}.${key}`)
+    }
+  }
+  for (const k of ['not_an_answer', 'pause', 'lead_in', 'task_starts'] as const) {
+    if (!Array.isArray(d.words?.[k])) throw new Error(`no words.${k}`)
+  }
+  return d
+}
+
+// ── state ────────────────────────────────────────────────────────────────
+
+export type TalkAnswer = { key?: string; keys?: string[]; msg?: number }
+export type TalkState = {
+  version: 1
+  created: string
+  step: string // a screen id, or 'done'
+  part: number // messages of this screen already sent
+  open: boolean // its question waits for his answer
+  asked_again: boolean // the one repeat after «привет» / «ok» is used up on this screen
+  answers: Record<string, TalkAnswer>
+  messages: Record<string, number[]>
+  done_at?: string
+}
+
+export function statePathOf(home: string): string {
+  return join(samDataDir(home), 'state', 'onboarding', 'first-talk.json')
+}
+
+function freshState(now: Date): TalkState {
+  return { version: 1, created: now.toISOString(), step: '', part: 0, open: false, asked_again: false, answers: {}, messages: {} }
+}
+
+/** Never talked before: no line of either side in his private chat's archive and no user-profile card. An unreadable
+ * folder is «not new»: silence towards a new person is repaired by the agent, a second first talk is not. */
+export function isNew(home: string, ownerId: string): boolean {
+  const root = archiveRoot(home)
+  if (!root) return false
+  if (existsSync(join(samDataDir(home), 'memory', 'cards', 'user-profile.md'))) return false
+  try {
+    const dir = archiveChatDir(root, ownerId)
+    return !readdirSync(dir).some(n => n.endsWith('.jsonl') && statSync(join(dir, n)).size > 0)
+  } catch (err) {
+    return (err as NodeJS.ErrnoException).code === 'ENOENT'
+  }
+}
+
+/** A linked WhatsApp account in his config.json. Unreadable → none. */
+function whatsappLinked(home: string): boolean {
+  try {
+    const a = JSON.parse(readFileSync(join(samDataDir(home), 'config.json'), 'utf8')).whatsapp_accounts
+    return a != null && (Array.isArray(a) ? a.length : Object.keys(a).length) > 0
+  } catch {
+    return false
+  }
+}
+
+// ── reading his words ────────────────────────────────────────────────────
+
+const PRESS = 'ft:'
+export function pressData(screen: string, key: string): string {
+  return `${PRESS}${screen}:${key}`
+}
+
+/** Lower case, no emoji / punctuation at the ends, one space. */
+function norm(s: string): string {
+  return s.toLowerCase().replace(/ё/g, 'е').replace(/[’`]/g, "'").replace(/^[^\p{L}\p{N}]+|[^\p{L}\p{N}]+$/gu, '').replace(/\s+/g, ' ')
+}
+
+const startsWithWords = (text: string, words: string): boolean => text === words || new RegExp(`^${words.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}[^\\p{L}\\p{N}]`, 'u').test(text)
+
+const isOneOf = (text: string, list: string[]): boolean => list.some(w => norm(w) === norm(text))
+
+export function isNotAnAnswer(text: string, words: TalkData['words']): boolean {
+  return norm(text) === '' || isOneOf(text, words.not_an_answer)
+}
+
+/** His name from a typed or spoken answer: greetings and a lead-in dropped, up to 3 words left. undefined = not a name. */
+export function nameFrom(text: string, words: TalkData['words']): string | undefined {
+  let rest = text.trim()
+  for (let cut = true; cut; ) {
+    cut = false
+    rest = rest.replace(/^[^\p{L}\p{N}]+/u, '')
+    const low = norm(rest)
+    const lead = [...words.lead_in, ...words.not_an_answer]
+      .filter(w => startsWithWords(low, norm(w)))
+      .sort((a, b) => b.length - a.length)[0]
+    // A greeting that is the whole rest is no name; a lead-in alone («Я») neither.
+    if (lead) {
+      rest = rest.slice(norm(lead).length)
+      cut = true
+    }
+  }
+  rest = rest.replace(/[\s.,!…)]+$/u, '').replace(/\s+/g, ' ')
+  if (!rest || /[?@/\\<>{}\[\]:;\d\n]/.test(rest) || rest.split(' ').length > 3 || rest.length > 40) return undefined
+  if (words.task_starts.some(w => startsWithWords(norm(rest), norm(w)))) return undefined
+  return rest[0].toUpperCase() + rest.slice(1)
+}
+
+const PLACE_MAX = 200
+
+// ── the script ───────────────────────────────────────────────────────────
+
+export type TalkMessage = {
+  chatId: string
+  fromId: string
+  private: boolean
+  msgId?: number
+  kind: string // text · voice · location · photo · …
+  text: string // the body; a voice — its transcript
+  transcribed?: boolean // voice: `text` is what he said
+  forwarded: boolean
+  firstName?: string
+}
+export type TalkPress = { data: string; fromId: string; chatId?: string; chatType?: string; messageId?: number }
+
+export type FirstTalkDeps = {
+  home: string
+  stateDir: string
+  api: Api
+  ownerId: () => string | undefined
+  /** The one hand-over event of a script that ended with a button. */
+  notify: (content: string, meta: Record<string, string>) => Promise<unknown>
+  log: (line: string) => void // stderr
+  coreDir?: string
+  now?: () => number
+  /** Test seams, ms. */
+  probeEveryMs?: number
+  probeSlowMs?: number
+  repeatAfterMs?: number
+  retryBaseMs?: number
+}
+
+const PROBE_FAST_FOR_MS = 10 * 60_000
+const PROBE_FOR_MS = 24 * 3600_000
+const TICK = '✓ '
+const PRESSED = '✅ '
+
+export type FirstTalk = ReturnType<typeof createFirstTalk>
+
+export function createFirstTalk(d: FirstTalkDeps) {
+  const now = d.now ?? Date.now
+  const statePath = statePathOf(d.home)
+  const skillDir = join(d.coreDir ?? coreDirOf(d.home), SKILL_REL)
+  const write = createStateLineWriter({ file: join(d.stateDir, 'first-talk.log'), goesOn: 'the first talk continues', log: d.log })
+  const line = (step: string, event: string, ms?: number, err?: unknown) =>
+    write(`${new Date(now()).toISOString()} pid=${process.pid} step=${step || '-'} event=${event} ms=${ms ?? '-'} err=${err === undefined ? '-' : errorClassOf(err)}\n`)
+
+  let data: TalkData
+  let state: TalkState
+  let on = false
+  let started = false
+  let telegramName: string | undefined
+  let name: string | undefined
+  const said = new Map<number, string>() // his answers' texts, this process only (hand-over; a voice has no other text)
+  let repeatWanted = false
+  let repeatTimer: ReturnType<typeof setTimeout> | undefined
+  let retryTimer: ReturnType<typeof setTimeout> | undefined
+  let wakeProbe: (() => void) | undefined
+
+  // Everything that reads or moves the script runs one at a time, in order.
+  let chain: Promise<unknown> = Promise.resolve()
+  function inOrder<T>(job: () => Promise<T>): Promise<T> {
+    const p = chain.then(job)
+    chain = p.catch(() => {})
+    return p
+  }
+
+  const lang = (): UiLang => uiLangOf(d.home)
+  const screen = (): TalkScreen => data.screens[state.step]
+
+  function save(): void {
+    const tmp = `${statePath}.${process.pid}.tmp`
+    try {
+      mkdirSync(dirname(statePath), { recursive: true, mode: 0o700 })
+      writeFileSync(tmp, JSON.stringify(state, null, 1) + '\n', { mode: 0o600 })
+      renameSync(tmp, statePath)
+    } catch (err) {
+      line(state.step, 'state-write-failed', undefined, err)
+    }
+  }
+
+  // Decided once, at start, before this process archives anything.
+  try {
+    const file = join(skillDir, DATA_NAME)
+    const owner = d.ownerId()
+    let old: Partial<TalkState> | undefined
+    if (existsSync(statePath)) old = JSON.parse(readFileSync(statePath, 'utf8')) as Partial<TalkState>
+    if (existsSync(file) && old?.step !== 'done' && owner && (old || isNew(d.home, owner))) {
+      data = loadTalkData(file)
+      const s = { ...freshState(new Date(now())), ...(old ?? {}) } as TalkState
+      if (!s.step) s.step = data.order[0]
+      if (!data.screens[s.step]) throw new Error('unknown step in the state file')
+      state = s
+      on = true
+      save() // from here the agent sees that the script leads (skill user-onboarding, «first-hello»)
+    }
+  } catch (err) {
+    on = false
+    line('-', 'off', undefined, err)
+    d.log(`telegram channel: first talk off (${errorClassOf(err)}) — the agent leads it as before\n`)
+  }
+
+  // ── sending ──
+
+  /** Retries a lost connection, a 5xx and a 429; every other refusal is thrown at once. */
+  async function send<T>(call: () => Promise<T>): Promise<T> {
+    for (let i = 0; ; i++) {
+      try {
+        return await call()
+      } catch (err) {
+        const code = err instanceof GrammyError ? err.error_code : undefined
+        const retry = code === undefined || code === 429 || code >= 500
+        if (!retry || i >= 3) throw err
+        const after = err instanceof GrammyError ? err.parameters?.retry_after : undefined
+        line(state.step, 'retry', undefined, err)
+        await new Promise(r => setTimeout(r, after ? after * 1000 : (d.retryBaseMs ?? 500) * 2 ** i))
+      }
+    }
+  }
+
+  function withName(t: string): string {
+    if (name) return t.replace('[name]', name).replace('[Name]', name)
+    const bare = t.replace(', [name]', '').replace('[Name], ', '')
+    return t.startsWith('[Name]') ? bare[0].toUpperCase() + bare.slice(1) : bare
+  }
+
+  function labelOf(key: string, s: TalkScreen): string | undefined {
+    const l = s.buttons![key].label
+    return l === 'telegram-name' ? telegramName : l[lang()]
+  }
+
+  /** The keys his ticks cover, «all of it» included when everything is ticked. */
+  function ticked(s: TalkScreen, step: string): Set<string> {
+    const picks = new Set(state.answers[step]?.keys ?? [])
+    if (s.tick && tickKeys(s).every(k => picks.has(k))) picks.add(s.tick.all)
+    return picks
+  }
+  const tickKeys = (s: TalkScreen): string[] => s.rows!.flat().filter(k => k !== s.tick!.all && k !== s.tick!.next)
+
+  function inline(step: string, pressed?: string): InlineKeyboardMarkup {
+    const s = data.screens[step]
+    const ticks = s.tick ? ticked(s, step) : undefined
+    return {
+      inline_keyboard: s.rows!
+        .map(row => row.flatMap(key => {
+          const label = labelOf(key, s)
+          if (!label) return []
+          return [{ text: `${key === pressed ? PRESSED : ticks?.has(key) ? TICK : ''}${label}`, callback_data: pressData(step, key) }]
+        }))
+        .filter(row => row.length),
+    }
+  }
+
+  function underTheField(s: TalkScreen): ReplyKeyboardMarkup {
+    return {
+      keyboard: s.rows!.map(row => row.map(key => ({ text: labelOf(key, s)!, ...(s.buttons![key].location ? { request_location: true as const } : {}) }))),
+      resize_keyboard: true,
+      one_time_keyboard: true,
+    }
+  }
+
+  async function sendOne(owner: string, s: TalkScreen, text: string, withButtons: boolean, picture?: string): Promise<number> {
+    let body = withName(text)
+    let entities: { type: 'bold'; offset: number; length: number }[] | undefined
+    if (s.progress) {
+      const { filled, empty, of, label } = data.progress
+      const bar = `${filled.repeat(s.progress)}${empty.repeat(of - s.progress)} `
+      entities = [{ type: 'bold', offset: bar.length, length: label[lang()].length }]
+      body = `${bar}${label[lang()]}\n${body}`
+    }
+    const markup = !withButtons ? {} : { reply_markup: s.keyboard ? underTheField(s) : inline(state.step) }
+    if (picture) {
+      try {
+        const m = await send(() => d.api.sendPhoto(owner, new InputFile(picture), { caption: body, ...markup }))
+        return m.message_id
+      } catch (err) {
+        // Not allowed to write yet → the probe goes on. A refused picture must not cost him the greeting.
+        if (!(err instanceof GrammyError) || notAllowedYet(err)) throw err
+        line(state.step, 'picture-refused', undefined, err)
+      }
+    }
+    const m = await send(() => d.api.sendMessage(owner, body, { ...markup, ...(entities ? { entities } : {}) }))
+    return m.message_id
+  }
+
+  function pictureOf(s: TalkScreen): string | undefined {
+    if (!s.picture) return undefined
+    const p = join(skillDir, s.picture[lang()])
+    if (existsSync(p)) return p
+    line(state.step, 'picture-missing')
+    return undefined
+  }
+
+  // ── moving ──
+
+  function shouldAsk(s: TalkScreen): boolean {
+    const w = s.when
+    if (!w) return true
+    if (w.needs) return neededByTask() === w.needs && !(w.needs === 'whatsapp' && whatsappLinked(d.home))
+    const a = state.answers[w.screen!]
+    return w.is !== undefined ? a?.key === w.is : a !== undefined && a.key !== w.not
+  }
+
+  function neededByTask(): string | undefined {
+    for (const [step, a] of Object.entries(state.answers)) {
+      const n = a.key ? data.screens[step]?.buttons?.[a.key]?.needs : undefined
+      if (n) return n
+    }
+    return undefined
+  }
+
+  function next(): void {
+    const i = data.order.indexOf(state.step)
+    state.step = data.order[i + 1] ?? 'done'
+    state.part = 0
+    state.open = false
+    state.asked_again = false
+    repeatWanted = false
+    clearTimeout(repeatTimer)
+  }
+
+  /** Sends on until a question is open or the script is over. A failure keeps the place; the retry goes on from there. */
+  async function run(): Promise<void> {
+    const owner = d.ownerId()
+    if (!on || !owner || state.open) return
+    clearTimeout(retryTimer)
+    try {
+      while (state.step !== 'done') {
+        const s = screen()
+        if (!shouldAsk(s)) {
+          next()
+          continue
+        }
+        while (state.part < s.messages.length) {
+          const last = state.part === s.messages.length - 1
+          const t0 = now()
+          const id = await sendOne(owner, s, s.messages[state.part][lang()], last && s.rows != null, state.part === 0 ? pictureOf(s) : undefined)
+          ;(state.messages[state.step] ??= []).push(id)
+          state.part += 1
+          if (last && s.rows) state.open = true
+          line(state.step, 'sent', now() - t0)
+          save()
+        }
+        if (state.open) return
+        next()
+      }
+      await finish()
+    } catch (err) {
+      line(state.step, 'send-failed', undefined, err)
+      save()
+      if (!greeted()) throw err
+      if (!notAllowedYet(err)) retryTimer = setTimeout(() => void inOrder(run).catch(() => {}), 30_000)
+    }
+  }
+
+  const greeted = (): boolean => state.step !== data.order[0] || (state.messages[data.order[0]]?.length ?? 0) > 0
+
+  /** The words for the hand-over: this process heard them, or the archive has them under their id. */
+  function wordsOf(msg: number | undefined): string | undefined {
+    if (msg == null) return undefined
+    const heard = said.get(msg)
+    if (heard) return heard
+    try {
+      const dir = archiveChatDir(archiveRoot(d.home)!, d.ownerId()!)
+      for (const f of readdirSync(dir).filter(n => /^\d{4}-\d{2}\.jsonl$/.test(n)).sort().reverse()) {
+        for (const l of readFileSync(join(dir, f), 'utf8').split('\n').reverse()) {
+          if (!l.includes(`"msg_id":${msg},`)) continue
+          const row = JSON.parse(l) as { msg_id?: number; kind?: string; text?: string }
+          if (row.msg_id === msg && row.kind !== 'voice') return row.text
+        }
+      }
+    } catch {}
+    return undefined
+  }
+
+  /** «S1: his own words «Аня» (msg 12) | … | S5: home, work | S6: cleaner «…», needs whatsapp» — the one format of the
+   * hand-over. No `;`: it may ride in a meta value (safeName, text-clip.ts). */
+  function answersLine(): string {
+    const out: string[] = []
+    const show = (msg?: number) => {
+      const w = safeAttr(clipUtf16(wordsOf(msg), PLACE_MAX))
+      return `${w ? `«${w}» ` : ''}(msg ${msg})`
+    }
+    for (const step of data.order) {
+      const s = data.screens[step]
+      if (!s.rows) continue
+      const a = state.answers[step]
+      if (!a) out.push(`${step}: not asked`)
+      else if (a.key === 'tg') out.push(`${step}: name from Telegram${telegramName ? ` «${safeAttr(telegramName)}»` : ''}`)
+      else if (s.typed === 'task' && a.msg != null) out.push(`${step}: his own task (msg ${a.msg})${a.keys?.length ? `, ticked before: ${a.keys.join(', ')}` : ''}`)
+      else if (a.msg != null) out.push(`${step}: his own words ${show(a.msg)}`)
+      else if (a.keys) out.push(`${step}: ${a.keys.join(', ') || 'nothing ticked'}`)
+      else {
+        const b = a.key ? s.buttons?.[a.key] : undefined
+        const label = b && b.label !== 'telegram-name' ? ` «${b.label[lang()]}»` : ''
+        out.push(`${step}: ${a.key}${label}${b?.needs ? `, needs ${b.needs}` : ''}`)
+      }
+    }
+    return out.join(' | ')
+  }
+
+  function close(): void {
+    state.step = 'done'
+    state.open = false
+    state.done_at = new Date(now()).toISOString()
+    on = false
+    clearTimeout(repeatTimer)
+    save()
+    line('done', 'done')
+  }
+
+  async function finish(): Promise<void> {
+    const answers = answersLine()
+    close()
+    try {
+      await d.notify(`First talk done. ${answers}. State: ${statePath}`, { event: 'first_talk', first_talk: 'done', ts: state.done_at! })
+    } catch (err) {
+      line('done', 'handover-failed', undefined, err)
+    }
+  }
+
+  /** Telegram removes the keyboard under the field only with a message; it is deleted at once. */
+  async function dropFieldKeyboard(owner: string): Promise<void> {
+    try {
+      const m = await d.api.sendMessage(owner, '👌', { reply_markup: { remove_keyboard: true } })
+      void d.api.deleteMessage(owner, m.message_id).catch(err => line(state.step, 'keyboard-note-kept', undefined, err))
+    } catch (err) {
+      line(state.step, 'keyboard-not-dropped', undefined, err)
+    }
+  }
+
+  async function answered(a: TalkAnswer): Promise<void> {
+    const s = screen()
+    state.answers[state.step] = { ...(state.answers[state.step]?.keys && a.msg != null ? { keys: state.answers[state.step].keys } : {}), ...a }
+    const field = s.keyboard != null
+    next()
+    save()
+    if (field) await dropFieldKeyboard(d.ownerId()!)
+    await run()
+  }
+
+  /** The open question once more; its earlier copies stay valid. */
+  async function askAgain(): Promise<void> {
+    const s = screen()
+    const t = (s.again ?? s.messages[s.messages.length - 1])[lang()]
+    try {
+      state.messages[state.step].push(await sendOne(d.ownerId()!, s, t, true))
+      save()
+      line(state.step, 'repeat')
+    } catch (err) {
+      line(state.step, 'send-failed', undefined, err)
+    }
+  }
+
+  function mark(messageId: number | undefined, step: string, pressed?: string): Promise<unknown> {
+    if (messageId == null) return Promise.resolve()
+    return d.api.editMessageReplyMarkup(d.ownerId()!, messageId, { reply_markup: inline(step, pressed) })
+      .catch(err => line(step, 'mark-failed', undefined, err))
+  }
+
+  /** One button of the open question, pressed or said in its own words. */
+  async function choose(key: string, messageId?: number): Promise<void> {
+    const step = state.step
+    const s = screen()
+    const b = s.buttons![key]
+    messageId ??= state.messages[step]?.at(-1) // said in words → the last copy of the question
+    line(step, 'answer')
+    if (s.tick && key !== s.tick.next) {
+      const all = tickKeys(s)
+      const picks = state.answers[step]?.keys ?? []
+      const has = ticked(s, step).has(key)
+      const keys = key === s.tick.all ? (has ? [] : all) : has ? picks.filter(k => k !== key) : [...picks, key]
+      state.answers[step] = { keys }
+      save()
+      await mark(messageId, step)
+      return
+    }
+    if (!s.keyboard) void mark(messageId, step, key)
+    if (b.type) return // his next message is the answer
+    if (s.tick) return answered({ keys: state.answers[step]?.keys ?? [] })
+    if (step === data.order[0] && key === 'tg') name = telegramName
+    if (b.closing) {
+      state.answers[step] = { key }
+      try {
+        const m = await send(() => d.api.sendMessage(d.ownerId()!, b.closing![lang()]))
+        ;(state.messages[step] ??= []).push(m.message_id)
+      } catch (err) {
+        line(step, 'send-failed', undefined, err)
+      }
+      return finish()
+    }
+    return answered({ key })
+  }
+
+  // ── the greeting: as soon as Telegram lets the bot write ──
+
+  const notAllowedYet = (err: unknown): boolean => err instanceof GrammyError && (err.error_code === 403 || (err.error_code === 400 && /chat not found|PEER_ID_INVALID/i.test(err.description)))
+
+  async function greet(): Promise<boolean> {
+    if (!on) return false
+    if (greeted()) {
+      await run()
+      return true
+    }
+    const owner = d.ownerId()
+    if (!owner) return false
+    if (!telegramName) await learnName(owner)
+    try {
+      await run()
+      return true
+    } catch {
+      return false
+    }
+  }
+
+  async function learnName(owner: string): Promise<void> {
+    try {
+      const c = await d.api.getChat(owner, AbortSignal.timeout(3000) as never)
+      telegramName = clipUtf16(c.first_name?.trim(), 40) || undefined
+    } catch (err) {
+      line(state.step, 'no-telegram-name', undefined, err)
+    }
+  }
+
+  async function probe(): Promise<void> {
+    const t0 = now()
+    line(state.step, 'probe-start')
+    while (on && !greeted() && now() - Date.parse(state.created) < PROBE_FOR_MS) {
+      let pause = now() - t0 < PROBE_FAST_FOR_MS ? (d.probeEveryMs ?? 1000) : (d.probeSlowMs ?? 10_000)
+      const owner = d.ownerId()
+      try {
+        if (owner) {
+          await d.api.sendChatAction(owner, 'typing', undefined, AbortSignal.timeout(8000) as never)
+          line(state.step, 'allowed', now() - t0)
+          if (await inOrder(greet)) return
+        }
+      } catch (err) {
+        if (err instanceof GrammyError && err.parameters?.retry_after) pause = Math.max(pause, err.parameters.retry_after * 1000)
+        else if (!notAllowedYet(err)) line(state.step, 'probe-error', undefined, err)
+      }
+      await new Promise<void>(r => {
+        const t = setTimeout(r, pause)
+        wakeProbe = () => { clearTimeout(t); r() }
+      })
+    }
+  }
+
+  return {
+    /** The script leads (or will lead) this install's first talk. */
+    active: (): boolean => on,
+    note: (event: string, ms?: number) => line(on ? state.step : '-', event, ms),
+    /** Polling works: greet when allowed, or go on from the saved place. Once per process. */
+    begin(): void {
+      if (!on || started) return
+      started = true
+      void (async () => {
+        if (!greeted()) return probe()
+        if (state.answers[data.order[0]]?.key === 'tg' || state.step === data.order[0]) await learnName(d.ownerId()!)
+        await inOrder(async () => {
+          const a = state.answers[data.order[0]]
+          name = a?.key === 'tg' ? telegramName : a?.msg != null ? nameFrom(wordsOf(a.msg) ?? '', data.words) : undefined
+          await run()
+        })
+      })().catch(err => line(state.step, 'begin-failed', undefined, err))
+    },
+    /** A press of the script's own buttons → true (handled, whatever came of it). */
+    async onPress(p: TalkPress, toast: (text?: string) => Promise<unknown>): Promise<boolean> {
+      if (!p.data.startsWith(PRESS)) return false
+      const [step, key] = p.data.slice(PRESS.length).split(':')
+      const mine = on && p.fromId === d.ownerId() && p.chatId === p.fromId && p.chatType === 'private'
+      const t = mine && step === state.step ? data.screens[step].buttons?.[key]?.type?.[lang()] : undefined
+      void toast(t).catch(() => {})
+      if (!mine) return true
+      await inOrder(async () => {
+        // A press of an answered question changes nothing.
+        if (on && state.open && step === state.step && data.screens[step].buttons?.[key]) await choose(key, p.messageId)
+      }).catch(err => line(step, 'press-failed', undefined, err))
+      return true
+    },
+    /** His message while the script runs. `consumed` → the session is not woken; `meta` → it is, with these attributes. */
+    onMessage(m: TalkMessage): Promise<{ consumed: true } | { meta: Record<string, string> } | null> {
+      if (!on || !m.private || m.fromId !== d.ownerId() || m.chatId !== m.fromId) return Promise.resolve(null)
+      return inOrder(async () => {
+        if (!on) return null
+        const body = m.text.trim()
+        const isStart = m.kind === 'text' && /^\/start(@\w+)?(\s|$)/i.test(body)
+        const words = (m.kind === 'text' || (m.kind === 'voice' && m.transcribed === true)) && !m.forwarded
+        if (isStart) line(state.step, 'start-command')
+        if (!greeted()) {
+          // He wrote first, so the bot may write now. What he wrote before the question is no answer to it.
+          telegramName ??= clipUtf16(m.firstName?.trim(), 40) || undefined
+          const ok = await greet()
+          wakeProbe?.()
+          if (ok && (isStart || (words && isNotAnAnswer(body, data.words)))) return { consumed: true as const }
+          return toAgent()
+        }
+        if (isStart) return { consumed: true as const }
+        if (!state.open) await run()
+        if (!on || !state.open) return on ? toAgent() : null
+
+        const s = screen()
+        if (m.kind === 'location' && !m.forwarded && s.typed === 'place') return own(m.msgId, body)
+        if (!words) return toAgent()
+        const said1 = Object.keys(s.buttons ?? {}).find(k => labelOf(k, s) !== undefined && norm(labelOf(k, s)!) === norm(body))
+        if (said1 && !s.buttons![said1].location) {
+          await choose(said1)
+          return { consumed: true as const }
+        }
+        if (isOneOf(body, data.words.pause)) {
+          // «pause» is no place and no task; the agent answers it and the question waits, not repeated at once.
+          const r = toAgent()
+          repeatWanted = false
+          return r
+        }
+        if (isNotAnAnswer(body, data.words)) {
+          if (!state.asked_again) {
+            state.asked_again = true
+            await askAgain()
+            return { consumed: true as const }
+          }
+          if (s.typed !== 'name') return toAgent()
+          await answered({ key: 'none' })
+          return { consumed: true as const }
+        }
+        if (s.typed === 'name') {
+          const n = nameFrom(body, data.words)
+          if (!n) return toAgent()
+          name = n
+          return own(m.msgId, n)
+        }
+        if (s.typed === 'place' && !body.includes('?') && body.length <= PLACE_MAX) return own(m.msgId, body)
+        if (s.typed === 'task') {
+          // His own task ends the script: this very message is the hand-over, with its full envelope.
+          state.answers[state.step] = { ...(state.answers[state.step]?.keys ? { keys: state.answers[state.step].keys } : {}), msg: m.msgId }
+          const step = state.step
+          const answers = answersLine()
+          line(step, 'own-task')
+          close()
+          return { meta: { first_talk: 'done', first_talk_answers: safeAttr(answers) ?? '', first_talk_state: statePath } }
+        }
+        return toAgent()
+
+        async function own(msg: number | undefined, text: string): Promise<{ consumed: true }> {
+          if (msg != null) said.set(msg, text)
+          line(state.step, 'answer')
+          await answered({ msg })
+          return { consumed: true as const }
+        }
+        function toAgent(): { meta: Record<string, string> } {
+          repeatWanted = true
+          line(state.step, 'to-agent')
+          return { meta: { first_talk_step: state.step } }
+        }
+      }).catch(err => {
+        line(state.step, 'message-failed', undefined, err)
+        return null
+      })
+    },
+    /** The agent answered him while a question is open → that question once more, after the agent's last message. */
+    onAgentReply(chatId: string): void {
+      if (!on || !repeatWanted || chatId !== d.ownerId()) return
+      clearTimeout(repeatTimer)
+      repeatTimer = setTimeout(() => {
+        void inOrder(async () => {
+          if (!on || !repeatWanted || !state.open) return
+          repeatWanted = false
+          await askAgain()
+        })
+      }, d.repeatAfterMs ?? 3000)
+    },
+  }
+}
+
+/** The channel token, waited for: `read` every 250 ms; taken when two reads in a row agree (never a half-written one). */
+export async function waitForToken(read: () => string | undefined, everyMs = 250): Promise<string> {
+  let last: string | undefined
+  for (;;) {
+    const t = read()
+    if (t && t === last) return t
+    last = t
+    await new Promise(r => setTimeout(r, everyMs))
+  }
+}

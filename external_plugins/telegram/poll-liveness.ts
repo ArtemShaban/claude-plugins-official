@@ -69,6 +69,8 @@ export interface PollLivenessOptions {
   /** Seconds added to the request's own poll timeout. Default POLL_SLACK_S. */
   slackS?: number
   pid?: number
+  /** true → nothing is written until begin(). */
+  deferred?: boolean
   nowMs?: () => number
   /** One line per write-failure streak. Default: stderr. */
   log?: (line: string) => void
@@ -92,6 +94,8 @@ export function createPollLiveness(opts: PollLivenessOptions): {
   transformer: Transformer
   /** A startup attempt failed before onStart → consecutive_errors += 1, last_error = cls. */
   recordStartupFailure: (cls: PollErrorClass) => void
+  /** `deferred`: the first poll.json write and its started_at, when polling may really begin. */
+  begin: () => void
 } {
   const slackS = opts.slackS ?? POLL_SLACK_S
   const pid = opts.pid ?? process.pid
@@ -147,7 +151,13 @@ export function createPollLiveness(opts: PollLivenessOptions): {
     write()
   }
 
-  write()
+  // While the plugin waits for its token (first-talk.ts) there is nothing to poll: no poll.json of this pid = «no
+  // verdict» for the core watchdog; a started_at from then would read as «never fetched» 150 s later.
+  function begin(): void {
+    hb.started_at = nowS()
+    write()
+  }
+  if (!opts.deferred) begin()
 
   const transformer: Transformer = async (prev, method, payload, signal) => {
     if (method !== 'getUpdates') return prev(method, payload, signal)
@@ -173,7 +183,7 @@ export function createPollLiveness(opts: PollLivenessOptions): {
     }
   }
 
-  return { transformer, recordStartupFailure: fail }
+  return { transformer, recordStartupFailure: fail, begin }
 }
 
 // ── startup loop (D-914) ────────────────────────────────────────────────────

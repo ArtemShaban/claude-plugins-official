@@ -107,6 +107,7 @@ import { spawn } from 'child_process'
 import { createPollLiveness, createStartupLog, runStartupLoop } from './poll-liveness'
 import { createKeyboardMemory, editSuffix } from './edit-keyboard'
 import { logDropped, type ChatClass, type DropReason } from './dropped-log'
+import { createFirstTalk, waitForToken } from './first-talk'
 
 const STATE_DIR = process.env.TELEGRAM_STATE_DIR ?? join(homedir(), '.claude', 'channels', 'telegram')
 const ACCESS_FILE = join(STATE_DIR, 'access.json')
@@ -119,16 +120,21 @@ const GROUP_BUFFER_DIR = join(STATE_DIR, 'group-buffer')
 
 // Load ~/.claude/channels/telegram/.env into process.env. Real env wins.
 // Plugin-spawned servers don't get an env block — this is where the token lives.
-try {
-  // Token is a credential — lock to owner. No-op on Windows (would need ACLs).
-  chmodSync(ENV_FILE, 0o600)
-  for (const line of readFileSync(ENV_FILE, 'utf8').split('\n')) {
-    const m = line.match(/^(\w+)=(.*)$/)
-    if (m && process.env[m[1]] === undefined) process.env[m[1]] = m[2]
-  }
-} catch {}
+function loadChannelEnv(): void {
+  try {
+    // Token is a credential — lock to owner. No-op on Windows (would need ACLs).
+    chmodSync(ENV_FILE, 0o600)
+    for (const line of readFileSync(ENV_FILE, 'utf8').split('\n')) {
+      const m = line.match(/^(\w+)=(.*)$/)
+      if (m && process.env[m[1]] === undefined) process.env[m[1]] = m[2]
+    }
+  } catch {}
+}
+loadChannelEnv()
 
 const TOKEN = process.env.TELEGRAM_BOT_TOKEN
+// The token in use: TOKEN, or — on a new install that waits for it (first-talk.ts) — the one that came later.
+let botToken = TOKEN
 const STATIC = process.env.TELEGRAM_ACCESS_MODE === 'static'
 // D-528(b) (access-lock.ts): in a client container the host binds a read-only lock
 // at /etc/sam-telegram-access; then the list and the owner id come only from it, re-read on
@@ -261,7 +267,32 @@ const TTS_CMD = ttsCmd(process.env)
 // we also short-circuit on a known size hint to avoid a doomed API round-trip.
 const MAX_DOWNLOAD_BYTES = 20 * 1024 * 1024
 
-if (!TOKEN) {
+// Locked mode (D-528(b)): the lock, or deny-all when it is missing / unreadable / invalid —
+// never the home copy (chooseAccess in access-lock.ts).
+const readLockedAccess = ACCESS_LOCK.locked ? lockedAccessReader(ACCESS_LOCK.file, safeStderr) : null
+
+const bot = new Bot(TOKEN ?? 'no-token-yet', TOKEN ? {} : {
+  client: {
+    buildUrl: (root, _token, method, env) => {
+      if (!botToken) throw new Error('the bot has no token yet')
+      return `${root}/bot${botToken}/${env === 'test' ? 'test/' : ''}${method}`
+    },
+  },
+})
+// The first conversation of a new install (first-talk.ts). For everybody who already talks to this bot it is inactive.
+const firstTalk = createFirstTalk({
+  home: homedir(),
+  stateDir: STATE_DIR,
+  api: bot.api,
+  ownerId: () => lockOwnerId(ACCESS_LOCK, readLockedAccess, OWNER_TG_ID),
+  // Like the secretary's wake: no chat_id / message_id / user_id — it is the plugin's event, not his message.
+  notify: (content, meta) => mcp.notification({ method: 'notifications/claude/channel', params: { content, meta } }),
+  log: safeStderr,
+})
+
+// No token: a new install waits for it with the MCP side already up (the bot is made after the Claude login, its token
+// comes minutes later); any other install stops here, so the alert about a lost token stays.
+if (!TOKEN && !firstTalk.active()) {
   process.stderr.write(
     `telegram channel: TELEGRAM_BOT_TOKEN required\n` +
     `  set in ${ENV_FILE}\n` +
@@ -400,13 +431,12 @@ process.on('uncaughtException', (err: any) => {
 // in discord/server.ts and imessage/server.ts which use the identical pattern.
 const PERMISSION_REPLY_RE = /^\s*(y|yes|n|no)\s+([a-km-z]{5})\s*$/i
 
-const bot = new Bot(TOKEN)
 // The ONE Telegram file download (D-1066, tg-download.ts): one attempt (D-1087), TCP probe at 8 s, single-flight
 // per file_id, 180 s cap. Every site below goes through it; nothing else here calls getFile or builds a file URL.
-const { downloadTelegramFile } = createTelegramDownloader({ token: TOKEN })
+const { downloadTelegramFile } = createTelegramDownloader({ get token() { return botToken ?? '' } })
 // getUpdates time limit (poll timeout + 15 s) + the poll.json heartbeat the core
 // watchdog reads — poll-liveness.ts. Only getUpdates is touched.
-const pollLiveness = createPollLiveness({ stateDir: STATE_DIR, log: safeStderr })
+const pollLiveness = createPollLiveness({ stateDir: STATE_DIR, log: safeStderr, deferred: !TOKEN })
 bot.api.config.use(pollLiveness.transformer)
 // tg-edit-buttons (edit-keyboard.ts): each message's current inline keyboard, as Telegram returns it, so
 // edit_message can send it back — an edit without reply_markup removes the buttons. ctx.api inherits it.
@@ -650,9 +680,6 @@ const BOOT_ACCESS: Access | null = STATIC && !ACCESS_LOCK.locked
     })()
   : null
 
-// Locked mode (D-528(b)): the lock, or deny-all when it is missing / unreadable / invalid —
-// never the home copy (chooseAccess in access-lock.ts).
-const readLockedAccess = ACCESS_LOCK.locked ? lockedAccessReader(ACCESS_LOCK.file, safeStderr) : null
 if (ACCESS_LOCK.locked) {
   safeStderr(`telegram channel: access locked by the host (${ACCESS_LOCK.file})\n`)
 }
@@ -1030,6 +1057,8 @@ const mcp = new Server(
       'Messages from Telegram arrive as <channel source="telegram" chat_id="..." message_id="..." user="..." ts="...">. If the tag has an image_path attribute, Read that file — it is a photo the sender attached. If the tag has attachment_file_id, call download_attachment with that file_id to fetch the file, then Read the returned path. If the tag has a reply_to_message_id attribute, the sender used Telegram\'s reply feature on an earlier message — reply_to_text (and reply_to_quote, if present) shows what they replied to; treat it as the context for their message. Reply with the reply tool — pass chat_id back. Use reply_to (set to a message_id) only when replying to an earlier message; the latest message doesn\'t need a quote-reply, omit reply_to for normal responses.',
       '',
       'A message whose tag has unsupported_kind="<kind>" (body "(<kind>)") is a Telegram message of that kind the plugin could not read; its content is not passed — tell the sender, in their language, that you could not read it and ask them to send it as text.',
+      '',
+      'first_talk_step="<screen>" on a message: the plugin itself is leading the first conversation of a new person and its question <screen> is still open. Answer the message only; the plugin repeats its question after your reply. first_talk="done" (event="first_talk", or on the message with their own first task; first_talk_answers = the answers): the script is over, you go on. Both: skill user-onboarding.',
       '',
       'A <channel> block with meta event="reaction" is not a chat message — it means the sender changed their emoji reaction on an earlier message (message_id identifies which one). reaction_added / reaction_removed list the emoji they added/removed (space-separated). Use this for lightweight signals, e.g. a 👍 reaction on a message you sent asking for approval. Do not reply to a reaction unless it warrants one — often the right response is to act on the signal silently.',
       '',
@@ -1526,6 +1555,7 @@ mcp.setRequestHandler(CallToolRequestSchema, async req => {
             : `sent ${sentIds.length} parts (ids: ${sentIds.join(', ')})`
         const yesNoNote = yesNo ? (yesNoOn ? SUFFIX_ON : !yesNoHere ? SUFFIX_NOT_HERE : SUFFIX_OFF) : ''
         const doneNote = doneLabel != null ? (doneOn ? SUFFIX_DONE_ON : !doneHere ? SUFFIX_DONE_NOT_HERE : SUFFIX_DONE_OFF) : ''
+        firstTalk.onAgentReply(chat_id) // a question of the first talk is open → it is asked once more after this answer
         return { content: [{ type: 'text', text: result + voiceNote + yesNoNote + doneNote }] }
       }
       case 'react': {
@@ -1681,6 +1711,15 @@ setInterval(() => {
 // Security mirrors the text-reply path: allowFrom must contain the sender.
 bot.on('callback_query:data', async ctx => {
   const data = ctx.callbackQuery.data
+
+  // The first talk's own buttons (first-talk.ts): `ft:<screen>:<key>`; only the owner in his private chat moves it.
+  const talkMsg = ctx.callbackQuery.message
+  if (
+    await firstTalk.onPress(
+      { data, fromId: String(ctx.from.id), chatId: talkMsg && String(talkMsg.chat.id), chatType: talkMsg?.chat.type, messageId: talkMsg?.message_id },
+      text => ctx.answerCallbackQuery(text ? { text } : undefined),
+    )
+  ) return
 
   // «Да / Нет» and «Готово» press (D-890, yes-no.ts): the owner or a co-owner, in their own DM or a group of the
   // access list that lets them in (D-1049, pressCounts); a reaction
@@ -2802,6 +2841,24 @@ async function handleInbound(
 
     // Reply context (reply_to_message / quote, sanitized + clipped) rides in contextMeta, computed above.
 
+    // The first talk (first-talk.ts): an answer to its open question moves the script and does not wake the session;
+    // anything else wakes it as always, with the open screen named. null for everybody who already talks to the bot.
+    if (firstTalk.active()) {
+      const talk = await firstTalk.onMessage({
+        chatId: chat_id,
+        fromId: String(from.id),
+        private: ctx.chat!.type === 'private',
+        msgId,
+        kind: attachment?.kind ?? (downloadImage ? 'photo' : unsupportedKind ?? archiveKind ?? 'text'),
+        text: bodyText,
+        transcribed: voiceMeta.transcript_source === 'bridge',
+        forwarded: ctx.message?.forward_origin != null,
+        firstName: from.first_name,
+      })
+      if (talk && 'consumed' in talk) return
+      if (talk) Object.assign(baseMeta, talk.meta)
+    }
+
     // Group context-buffer delivery (group-buffer.ts): a configured group with
     // contextBuffer:true accumulates non-mention messages instead of dropping
     // them (see the gate() 'buffer' branch + the handleInbound branch above).
@@ -2891,6 +2948,19 @@ bot.catch(err => {
 // deaf to inbound messages until a full restart.
 // D-914: the loop lives in poll-liveness.ts (runStartupLoop) — own getMe with a
 // 15 s deadline, pause 1, 2, 4 … 60 s, each attempt in STATE_DIR/startup.log.
+if (!botToken) {
+  const t0 = Date.now()
+  firstTalk.note('token-wait-start')
+  safeStderr('telegram channel: new install, no bot token yet — waiting for it\n')
+  botToken = await waitForToken(() => {
+    loadChannelEnv()
+    const t = process.env.TELEGRAM_BOT_TOKEN
+    delete process.env.TELEGRAM_BOT_TOKEN // read afresh each time: a first read may catch a half-written file
+    return t && /^\d+:\S+$/.test(t) ? t : undefined
+  })
+  firstTalk.note('token-wait-end', Date.now() - t0)
+  pollLiveness.begin()
+}
 void runStartupLoop({
   bot,
   startOptions: {
@@ -2906,6 +2976,7 @@ void runStartupLoop({
     botUsername = info.username
     botUserId = String(info.id)
     process.stderr.write(`telegram channel: polling as @${info.username}\n`)
+    firstTalk.begin()
     // D-883 start-up catch-up, once per process: files of stored lines (≤ 90 days) and
     // secretary sends made before the out store. Background; never throws.
     if (!storeCatchUpDone && ARCHIVE_ROOT) {
