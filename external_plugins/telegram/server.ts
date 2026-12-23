@@ -65,7 +65,7 @@ import { readRichMessage } from './rich-message'
 import { appendArchive, archiveRoot, inboundTopicName, isTopicServiceMessage, learnTopicName, messageContextMeta, safeAttr, senderDisplayMeta, viaBotMeta } from './tg-archive'
 import { createSecretary, directResultText, loadSecretaryState, previewResultText, secretaryRoot, type SecretaryApi } from './secretary'
 import { isWatched as isTopicWatched, topicWatch, wakeLine as topicWakeLine } from './topic-watch'
-import { catchUp, createKeeper, createOutStore, isOwnDeliveredMedia, rememberRichOriginal, type Download } from './chat-store'
+import { catchUp, createKeeper, createOutStore, isOwnDeliveredMedia, isUnknownOutcome, rememberPhotoSource, rememberRichOriginal, type Download } from './chat-store'
 import { clipUtf16, safeName } from './text-clip'
 import { CO_OWNERS_FILE, SUFFIX_BUTTONS_NOT_HERE, SUFFIX_BUTTONS_OFF, SUFFIX_BUTTONS_ON, SUFFIX_DONE_NOT_HERE, SUFFIX_DONE_OFF, SUFFIX_DONE_ON, SUFFIX_NOT_HERE, SUFFIX_OFF, SUFFIX_ON, buttonsCanCount, choicesKeyboard, createButtonsLog, doneKeyboard, handleYesNoPress, readCoOwners, settingOn, wantsButtons, wantsDoneButton, wantsYesNo, yesNoButtonsOn, yesNoKeyboard } from './yes-no'
 import { QUEUE_KEYBOARD_SWITCH, queueKeyboardFor } from './queue-keyboard'
@@ -1269,8 +1269,21 @@ mcp.setRequestHandler(ListToolsRequestSchema, async () => ({
   ],
 }))
 
+/**
+ * What `reply` adds to the error of a send whose outcome is unknown (isUnknownOutcome). Without it the agent reads a
+ * plain «failed» and sends again: the duplicate photo of 05.12. confirmed = the ids this call already delivered.
+ * Spec sam-data dev/analysis/2026-12-23-tg-504-resend-spec.md §5; owner tg 59829.
+ */
+function unknownOutcomeNote(confirmed: number[]): string {
+  const parts = confirmed.length ? ` Confirmed parts of this call, do not repeat them (ids: ${confirmed.join(', ')}).` : ''
+  return `\nOutcome unknown: the message that failed may already be delivered, or appear minutes later; nothing after it was sent.${parts}` +
+    ' Do not send it again on your own: ask the person whether it arrived, and send it again only if it did not.'
+}
+
 mcp.setRequestHandler(CallToolRequestSchema, async req => {
   const args = (req.params.arguments ?? {}) as Record<string, unknown>
+  // The confirmed message ids of a plain `reply`; undefined for the other tools and for as_owner_to (secretary.ts).
+  let replyIds: number[] | undefined
   try {
     switch (req.params.name) {
       case 'reply': {
@@ -1335,6 +1348,8 @@ mcp.setRequestHandler(CallToolRequestSchema, async req => {
           }
         }
 
+        const sentIds: number[] = (replyIds = [])
+
         // Opt-in checklist path (owner msg 5347, 2026-07-20). Absent/empty
         // `checklist` falls straight through to the unchanged code below —
         // this branch always `return`s, so it can never affect the plain-
@@ -1384,7 +1399,6 @@ mcp.setRequestHandler(CallToolRequestSchema, async req => {
           }
         }
 
-        const sentIds: number[] = []
         let voiceNote = ''
 
         // Combined voice+caption path (owner order tg 10360, 2026-08-19): the
@@ -1403,12 +1417,15 @@ mcp.setRequestHandler(CallToolRequestSchema, async req => {
         // straight through (combinedVoiceSent stays false) to the ORIGINAL,
         // untouched pair-of-messages code below. That is deliberate: the
         // "text always sends even if voice fails" contract must never depend
-        // on this new path succeeding.
+        // on this new path succeeding. One exception: a sendVoice whose outcome
+        // is unknown (isUnknownOutcome) may have arrived — the pair would be a
+        // second copy, so its error goes up instead (owner tg 59829).
         let combinedVoiceSent = false
         if (args.voice === true && text.trim() && files.length === 0) {
           const captionCandidate = buildVoiceCaption(text, format)
           if (captionCandidate != null && TTS_CMD != null) {
             const oggPath = join(tmpdir(), `tg-voice-${randomBytes(6).toString('hex')}.ogg`)
+            let sendErr: unknown
             const outcome = await sendVoiceReply(true, oggPath, {
               synthesize: out => runTtsCmd(TTS_CMD!, text, out, TTS_LANG),
               sendVoice: async ogg => {
@@ -1417,8 +1434,13 @@ mcp.setRequestHandler(CallToolRequestSchema, async req => {
                   caption: captionCandidate.text,
                   ...(captionCandidate.parseMode ? { parse_mode: captionCandidate.parseMode } : {}),
                 }
-                const sent = await bot.api.sendVoice(chat_id, new InputFile(ogg), sendOpts)
-                sentIds.push(sent.message_id)
+                try {
+                  const sent = await bot.api.sendVoice(chat_id, new InputFile(ogg), sendOpts)
+                  sentIds.push(sent.message_id)
+                } catch (err) {
+                  sendErr = err
+                  throw err
+                }
               },
               cleanup: ogg => { try { unlinkSync(ogg) } catch {} },
               logError: reason => safeStderr(`telegram channel: voice+caption combined: ${reason}\n`),
@@ -1426,6 +1448,8 @@ mcp.setRequestHandler(CallToolRequestSchema, async req => {
             if (outcome === 'sent') {
               combinedVoiceSent = true
               voiceNote = ' +voice'
+            } else if (isUnknownOutcome(sendErr)) {
+              throw sendErr
             } else {
               // 'failed': the combined attempt already consumed sentIds only
               // on success, so nothing to unwind — fall through below.
@@ -1461,8 +1485,9 @@ mcp.setRequestHandler(CallToolRequestSchema, async req => {
 
           // Tables (spec sam-data dev/analysis/2026-12-09-tg-tables-spec.md §2; owner tg 56986 item 5): a text with a
           // markdown table goes as ONE Telegram rich message (Bot API 10.1) — a native table, never split. It carries
-          // what a one-chunk reply would: thread, reply_to, the last-message markup. Refused or failed → one degrade
-          // line and today's chunk path below (a formatting path must never drop a reply).
+          // what a one-chunk reply would: thread, reply_to, the last-message markup. Refused → one degrade line and
+          // the chunk path below (a formatting path must never drop a reply); an unknown outcome → the error goes up,
+          // since the table may have arrived (owner tg 59829).
           // The payload is OUR html (architect sam-data dev/analysis/2026-12-09-tg-tables-architect.md): the text may
           // quote untrusted content, and our converter escapes every character of it, so it can never become a tag,
           // button or media. The archive keeps the agent's original text.
@@ -1482,6 +1507,7 @@ mcp.setRequestHandler(CallToolRequestSchema, async req => {
               richSent = true
             }
           } catch (err) {
+            if (isUnknownOutcome(err)) throw err
             const why = (err instanceof Error ? err.message : String(err)).replace(/\s+/g, ' ').slice(0, 200)
             safeStderr(`telegram channel: rich table send failed (${why}), sending the reply by the chunked text path\n`)
           }
@@ -1517,6 +1543,7 @@ mcp.setRequestHandler(CallToolRequestSchema, async req => {
             const msg = err instanceof Error ? err.message : String(err)
             throw new Error(
               `reply failed after ${sentIds.length} of ${chunks.length} chunk(s) sent: ${msg}`,
+              { cause: err },
             )
           }
 
@@ -1532,6 +1559,7 @@ mcp.setRequestHandler(CallToolRequestSchema, async req => {
                 : {}),
             }
             if (PHOTO_EXTS.has(ext)) {
+              rememberPhotoSource(input, f)
               const sent = await bot.api.sendPhoto(chat_id, input, opts)
               sentIds.push(sent.message_id)
             } else {
@@ -1648,8 +1676,9 @@ mcp.setRequestHandler(CallToolRequestSchema, async req => {
     }
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err)
+    const unknown = replyIds !== undefined && (isUnknownOutcome(err) || isUnknownOutcome((err as { cause?: unknown } | null)?.cause))
     return {
-      content: [{ type: 'text', text: `${req.params.name} failed: ${msg}` }],
+      content: [{ type: 'text', text: `${req.params.name} failed: ${msg}${unknown ? unknownOutcomeNote(replyIds!) : ''}` }],
       isError: true,
     }
   }

@@ -26,6 +26,8 @@
 // Pure, side-effect-free (like idea-inbox.ts) so it's unit-testable without
 // grammY, a bot token, or a network — see telegram-format.test.ts.
 
+import { isUnknownOutcome } from './chat-store'
+
 /** Escape the three characters Telegram's HTML parse_mode treats as special
  * in text content. Order matters: '&' must be escaped first. */
 export function escapeHtml(s: string): string {
@@ -366,12 +368,12 @@ export function buildVoiceCaption(
  *      guarantee: a formatting bug must never drop a message
  *      (sent≠seen — CLAUDE.md §0).
  *
- * Deliberately does NOT try to distinguish "Telegram rejected the markup"
- * from "some unrelated send error" before falling back — if the underlying
- * failure is unrelated to formatting (network blip, chat blocked the bot,
- * etc.), the plain-text retry fails the same way and that real error still
- * propagates to the caller. The extra retry costs one wasted call in that
- * case and buys unconditional safety in the case that matters.
+ * One exception: an unknown outcome (isUnknownOutcome: HTTP 5xx, a network
+ * error, a timeout). Telegram may have created the message, so a second send
+ * could give the person two copies — the error goes up instead (owner tg 59829).
+ * Every other failure still falls back without asking why: if it is unrelated
+ * to formatting (chat blocked the bot, etc.), the plain-text retry fails the
+ * same way and that real error propagates.
  */
 export async function sendWithAutoFormat<T>(
   send: (text: string, parseMode: 'HTML' | undefined) => Promise<T>,
@@ -388,7 +390,8 @@ export async function sendWithAutoFormat<T>(
   if (formatted !== undefined) {
     try {
       return await send(formatted, 'HTML')
-    } catch {
+    } catch (err) {
+      if (isUnknownOutcome(err)) throw err
       // Fall through to the plain-text retry below.
     }
   }

@@ -7,11 +7,14 @@
  *
  * STATE ISOLATION: HOME, TMPDIR and TELEGRAM_STATE_DIR are a fresh mkdtemp dir; the settings are a tiny
  * `sam_data.py` fixture under that HOME (config-get only). Nothing under the real ~/.claude or ~/Workspace.
- * A file `rich-mode` beside the calls log makes the fake refuse sendRichMessage: `400` (ok:false) or `throw`
- * (network error).
+ * A file `fail-mode` beside the calls log ({method: {mode, rm?, after?}}) makes the fake fail the NEXT call of a method (`after` calls pass first):
+ * an HTTP code (ok:false), `throw` (network error) or `refused` (could not connect); `rm` = a file deleted at that moment.
+ *
+ * Second half: no hidden second send after an unknown outcome, and the photo of an unconfirmed send is kept. Spec:
+ * sam-data dev/analysis/2026-12-23-tg-504-resend-spec.md §3. Owner (tg 59829): «1 - ок / 2 -ок».
  */
 import { describe, test, expect, beforeAll, afterAll } from 'bun:test'
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, unlinkSync, writeFileSync } from 'fs'
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'fs'
 import { join } from 'path'
 import { tmpdir } from 'os'
 import { SAMPLE_A, SAMPLE_B, SAMPLE_C, SAMPLE_PROBE } from './rich-table.fixtures'
@@ -36,6 +39,10 @@ let dir: string
 let archive: string
 let callsLog: string
 let modeFile: string
+let updatesFile: string
+let ttsFail: string
+let photo: string
+let pdf: string
 let defaultsFile: string
 let child: ReturnType<typeof Bun.spawn> | null = null
 let stdoutBuf = ''
@@ -52,8 +59,13 @@ function setSwitches(s: { yesNo: boolean; queue: boolean }) {
     known_exceptions: [],
   }))
 }
+type Mode = '400' | '403' | '429' | '504' | 'throw' | 'refused'
+/** The next call of each named method fails once; {} = nothing fails. */
+function setFail(m: Record<string, { mode: Mode; rm?: string; after?: number }>) {
+  writeFileSync(modeFile, JSON.stringify(m))
+}
 function setRichMode(m: '400' | 'throw' | null) {
-  if (m == null) { if (existsSync(modeFile)) unlinkSync(modeFile) } else writeFileSync(modeFile, m)
+  setFail(m == null ? {} : { sendRichMessage: { mode: m } })
 }
 function calls(): any[] {
   return readFileSync(callsLog, 'utf8').split('\n').filter(Boolean).map(l => JSON.parse(l))
@@ -69,10 +81,12 @@ async function rpc(method: string, params: unknown): Promise<any> {
   }
   return responses.get(id)
 }
-async function reply(args: Record<string, unknown>): Promise<{ text: string; isError: boolean; sent: any[]; err: string }> {
+type ToolResult = { text: string; isError: boolean; sent: any[]; err: string }
+const reply = (args: Record<string, unknown>): Promise<ToolResult> => tool('reply', args)
+async function tool(name: string, args: Record<string, unknown>): Promise<ToolResult> {
   const before = calls().length
   const errBefore = stderr.length
-  const r = await rpc('tools/call', { name: 'reply', arguments: { chat_id: String(OWNER), ...args } })
+  const r = await rpc('tools/call', { name, arguments: { chat_id: String(OWNER), ...args } })
   const res = r.result ?? {}
   return { text: res.content?.[0]?.text ?? JSON.stringify(r), isError: res.isError === true, sent: calls().slice(before), err: stderr.slice(errBefore) }
 }
@@ -109,39 +123,68 @@ beforeAll(async () => {
 
   callsLog = join(dir, 'calls.log')
   writeFileSync(callsLog, '')
-  modeFile = join(dir, 'rich-mode')
+  modeFile = join(dir, 'fail-mode')
+  updatesFile = join(dir, 'updates.json')
+  ttsFail = join(dir, 'tts-fail')
+  const tts = join(dir, 'tts.sh')
+  writeFileSync(tts, `[ -e ${ttsFail} ] && exit 3\nprintf OGG > "$2"\n`)
+  photo = join(dir, 'chart.v2.PNG')
+  writeFileSync(photo, Buffer.from([0x89, 0x50, 0x4e, 0x47, 0, 1, 2, 255, 254]))
+  pdf = join(dir, 'doc.pdf')
+  writeFileSync(pdf, 'PDF')
   const preload = join(dir, 'fake-bot-api.ts')
   writeFileSync(preload, /* ts */ `
-import { appendFileSync, existsSync, readFileSync } from 'fs'
+import { appendFileSync, existsSync, readFileSync, unlinkSync, writeFileSync } from 'fs'
+const UPDATES = ${JSON.stringify(updatesFile)}
 const LOG = ${JSON.stringify(callsLog)}
 const MODE = ${JSON.stringify(modeFile)}
 let next = 500
+const json = (o: unknown) => new Response(JSON.stringify(o), { headers: { 'content-type': 'application/json' } })
 const fake = async (url: any, init?: any) => {
+  if (String(url).includes('/file/bot')) return new Response('KEPT')
   const method = String(url).split('/').pop()!
   let payload: any = {}
-  try { payload = JSON.parse(init?.body ?? '{}') } catch {}
+  if (init?.body != null && typeof init.body !== 'string') {
+    // An upload: read the multipart stream to its end, as Telegram would, and take the plain fields.
+    let body = ''
+    for await (const c of init.body) body += Buffer.from(c).toString('latin1')
+    for (const m of body.matchAll(/name="(\\w+)"\\r\\n\\r\\n([^\\r]*)/g)) payload[m[1]] = Buffer.from(m[2], 'latin1').toString('utf8')
+  } else try { payload = JSON.parse(init?.body ?? '{}') } catch {}
   let result: unknown = true
   if (method === 'getMe') result = { id: 1, is_bot: true, first_name: 'bot', username: 'test_bot' }
-  else if (method === 'getUpdates') { await new Promise(r => setTimeout(r, 200)); result = [] }
-  else if (method.startsWith('send')) {
+  else if (method === 'getUpdates') { await new Promise(r => setTimeout(r, 200)); result = existsSync(UPDATES) ? JSON.parse(readFileSync(UPDATES, 'utf8')) : []; if ((result as any[]).length) unlinkSync(UPDATES) }
+  else if (method === 'getFile') result = { file_id: payload.file_id, file_unique_id: 'u', file_size: 4, file_path: 'photos/f.jpg' }
+  else if (method.startsWith('send') || method === 'editMessageText' || method === 'answerCallbackQuery') {
     appendFileSync(LOG, JSON.stringify({ method, text: payload.text ?? null, rich_message: payload.rich_message ?? null, parse_mode: payload.parse_mode ?? null, reply_markup: payload.reply_markup ?? null, reply_parameters: payload.reply_parameters ?? null, message_thread_id: payload.message_thread_id ?? null }) + '\\n')
-    if (method === 'sendRichMessage' && existsSync(MODE)) {
-      const mode = readFileSync(MODE, 'utf8').trim()
-      if (mode === 'throw') throw new TypeError('fetch failed')
-      return new Response(JSON.stringify({ ok: false, error_code: 400, description: 'Bad Request: rich messages are not supported' }), { headers: { 'content-type': 'application/json' } })
+    const fails = existsSync(MODE) ? JSON.parse(readFileSync(MODE, 'utf8')) : {}
+    const fail = fails[method]
+    if (fail && fail.after > 0) {
+      fail.after--
+      writeFileSync(MODE, JSON.stringify(fails))
+    } else if (fail) {
+      delete fails[method]
+      writeFileSync(MODE, JSON.stringify(fails))
+      if (fail.rm) unlinkSync(fail.rm)
+      if (fail.mode === 'throw') throw new TypeError('fetch failed')
+      if (fail.mode === 'refused') throw Object.assign(new TypeError('Unable to connect.'), { code: 'ConnectionRefused' })
+      return json({ ok: false, error_code: Number(fail.mode), description: 'refused by the test' })
     }
-    const base = { message_id: next++, date: 1796800000, chat: { id: Number(payload.chat_id), type: 'private' } }
+    if (method === 'answerCallbackQuery') return json({ ok: true, result: true })
+    const base = { message_id: payload.message_id ?? next++, date: 1796800000, chat: { id: Number(payload.chat_id), type: 'private' } }
     // A rich message comes back with rich_message and NO text (Bot API 10.1).
-    result = method === 'sendRichMessage' ? { ...base, rich_message: { blocks: [] } } : { ...base, text: payload.text }
+    result = method === 'sendRichMessage' ? { ...base, rich_message: { blocks: [] } }
+      : method === 'sendPhoto' ? { ...base, photo: [{ file_id: 'P1' }] }
+      : method === 'sendVoice' ? { ...base, voice: { file_id: 'V1' }, caption: payload.caption }
+      : { ...base, text: payload.text }
   }
-  return new Response(JSON.stringify({ ok: true, result }), { headers: { 'content-type': 'application/json' } })
+  return json({ ok: true, result })
 }
 globalThis.fetch = fake as any
 require('node-fetch').default = fake
 `)
   child = Bun.spawn(['bun', '--preload', preload, join(import.meta.dir, 'server.ts')], {
     cwd: import.meta.dir,
-    env: { PATH: process.env.PATH ?? '/usr/bin:/bin', HOME: dir, TMPDIR: tmpX, TELEGRAM_STATE_DIR: stateDir, TELEGRAM_BOT_TOKEN: '1:test' },
+    env: { PATH: process.env.PATH ?? '/usr/bin:/bin', HOME: dir, TMPDIR: tmpX, TELEGRAM_STATE_DIR: stateDir, TELEGRAM_BOT_TOKEN: '1:test', SAM_TTS_CMD: `sh ${tts}` },
     stdin: 'pipe',
     stdout: 'pipe',
     stderr: 'pipe',
@@ -276,15 +319,12 @@ describe('AC-3 fallback: the reply is never lost', () => {
     expect(r.err.match(/rich table send failed/g)?.length).toBe(1)
   })
 
-  test('a network error on the rich send → the same fallback', async () => {
+  test('a network error on the rich send → one call and an error: the table may have arrived (tg 59829)', async () => {
     setRichMode('throw')
     const r = await reply({ text: SAMPLE_B })
     setRichMode(null)
-    expect(r.isError, r.text).toBe(false)
-    expect(r.sent[0].method).toBe('sendRichMessage')
-    expect(r.sent.slice(1).every(s => s.method === 'sendMessage')).toBe(true)
-    expect(r.sent.length).toBeGreaterThanOrEqual(2)
-    expect(r.err.match(/rich table send failed/g)?.length).toBe(1)
+    expect(r.isError, r.text).toBe(true)
+    expect(r.sent.map(s => s.method)).toEqual(['sendRichMessage'])
   })
 
   test('over 32 768 chars → today\'s path directly, no rich attempt', async () => {
@@ -389,5 +429,181 @@ describe('AC-6 archive', () => {
     setRichMode(null)
     const u = unconfirmedLines().find(l => l.text === marker)
     expect(u).toEqual(expect.objectContaining({ kind: 'text', outcome: 'unknown' }))
+  })
+})
+
+// ── no hidden second send after an unknown outcome (spec 2026-12-23-tg-504-resend) ─────────────────────────────
+
+const NOTE = /may already be delivered.*do not send it again.*ask the person/is
+const filesOf = (): string[] => {
+  const d = join(archive, String(OWNER), 'files')
+  return existsSync(d) ? readdirSync(d).sort() : []
+}
+const unconfirmedFiles = () => filesOf().filter(n => n.startsWith('unconfirmed-'))
+async function until(ok: () => boolean, what: string) {
+  for (let i = 0; i < 400 && !ok(); i++) await new Promise(r => setTimeout(r, 25))
+  if (!ok()) throw new Error(`timed out: ${what}; stderr: ${stderr.slice(-1500)}`)
+}
+
+let updateId = 1000
+/** A tap on item 0 of a checklist this server just sent; resolves when the tap was answered. */
+async function tapAfter(failMode: Mode | null): Promise<ToolResult> {
+  setFail({})
+  const c = await reply({ text: 'Список', checklist: ['раз', 'два'] })
+  const id = Number(c.text.match(/id: ([0-9]+)/)![1])
+  const before = calls().length
+  if (failMode) setFail({ editMessageText: { mode: failMode } })
+  writeFileSync(updatesFile, JSON.stringify([{
+    update_id: updateId++,
+    callback_query: {
+      id: `q${updateId}`, chat_instance: 'ci', data: 'chk:0', from: { id: OWNER, is_bot: false, first_name: 'u' },
+      message: { message_id: id, date: 1796800000, chat: { id: OWNER, type: 'private' }, text: c.sent[0].text.replace(/<[^>]+>/g, ''), reply_markup: c.sent[0].reply_markup },
+    },
+  }]))
+  await until(() => calls().slice(before).some(x => x.method === 'answerCallbackQuery'), 'the tap is answered')
+  const sent = calls().slice(before)
+  const answer = sent.find(x => x.method === 'answerCallbackQuery')
+  return { text: answer.text ?? '', isError: /Update failed/.test(answer.text ?? ''), sent: sent.filter(x => x !== answer && x.method !== 'answerCallbackQuery'), err: '' }
+}
+
+/** Every path that used to send a second time: [path, the failing method, run, the methods seen after a 400]. */
+const PATHS: [string, string, (m: Mode) => Promise<ToolResult>, string[]][] = [
+  ['reply text', 'sendMessage', () => reply({ text: '**a**' }), ['sendMessage', 'sendMessage']],
+  ['reply checklist', 'sendMessage', () => reply({ text: 'Список', checklist: ['раз'] }), ['sendMessage', 'sendMessage']],
+  ['reply table', 'sendRichMessage', () => reply({ text: '| a | b |\n|---|---|\n| 1 | 2 |' }), ['sendRichMessage', 'sendMessage']],
+  ['reply voice with caption', 'sendVoice', () => reply({ text: 'привет', voice: true }), ['sendVoice', 'sendMessage', 'sendVoice']],
+  ['edit_message', 'editMessageText', () => tool('edit_message', { message_id: '42', text: '**b**' }), ['editMessageText', 'editMessageText']],
+  ['checklist tap', 'editMessageText', m => tapAfter(m), ['editMessageText', 'editMessageText']],
+]
+
+describe('OB-01, OB-02, OB-03: path × failure', () => {
+  for (const [name, method, run, after400] of PATHS) {
+    for (const mode of ['504', 'throw'] as const) {
+      test(`${name}, ${mode} on the first attempt → one call, an error`, async () => {
+        setFail({ [method]: { mode } })
+        const r = await run(mode)
+        expect(r.sent.map(s => s.method), r.text).toEqual([method])
+        expect(r.isError, r.text).toBe(true)
+        if (name.startsWith('reply')) {
+          expect(r.text).toStartWith('reply failed')
+          expect(r.text).toMatch(NOTE)
+          expect(r.text).not.toContain('Confirmed parts')
+        } else expect(r.text).not.toMatch(NOTE)
+      })
+    }
+    test(`${name}, 400 on the first attempt → today's fallback delivers`, async () => {
+      setFail({ [method]: { mode: '400' } })
+      const r = await run('400')
+      expect(r.isError, r.text).toBe(false)
+      expect(r.sent.map(s => s.method)).toEqual(after400)
+      if (after400[1] === method) expect(r.sent.map(s => s.parse_mode)).toEqual(['HTML', null])
+    })
+  }
+
+  test('a failed synthesis still gives the text', async () => {
+    setFail({})
+    writeFileSync(ttsFail, '')
+    const r = await reply({ text: 'привет', voice: true })
+    rmSync(ttsFail)
+    expect(r.isError, r.text).toBe(false)
+    expect(r.sent.map(s => s.method)).toEqual(['sendMessage'])
+  })
+
+  test('a later part fails with 504 → the error names every delivered part, and nothing is sent after it', async () => {
+    const [one, two] = ['a'.repeat(200), 'b'.repeat(150)] // two chunks (limit 200)
+    setFail({ sendDocument: { mode: '504' } })
+    const r = await reply({ text: one + two, format: 'text', files: [pdf, photo] })
+    expect(r.sent.map(s => s.method)).toEqual(['sendMessage', 'sendMessage', 'sendDocument'])
+    const ids = [one, two].map(t => outLines().find(l => l.text === t).msg_id)
+    expect(r.text).toContain(`ids: ${ids.join(', ')}`)
+    expect(r.text).toMatch(NOTE)
+  })
+
+  test('the second chunk fails with a network error → «after 1 of 2», the first chunk named, the note', async () => {
+    setFail({ sendMessage: { mode: 'throw', after: 1 } })
+    const first = 'c'.repeat(200)
+    const r = await reply({ text: first + 'd'.repeat(150), files: [photo] })
+    expect(r.sent.map(s => s.method)).toEqual(['sendMessage', 'sendMessage'])
+    expect(r.text).toStartWith('reply failed: reply failed after 1 of 2 chunk(s) sent')
+    expect(r.text).toContain(`ids: ${outLines().find(l => l.text === first).msg_id}`)
+    expect(r.text).toMatch(NOTE)
+  })
+})
+
+describe('OB-03: the note only when the outcome is unknown', () => {
+  for (const mode of ['400', '403', '429', 'refused'] as const) {
+    for (const [method, file] of [['sendPhoto', () => photo], ['sendDocument', () => pdf]] as const) {
+      test(`${method}, ${mode} → a plain error, no note, no kept file`, async () => {
+        const before = unconfirmedFiles().length
+        setFail({ [method]: { mode } })
+        const r = await reply({ text: 'смотри', files: [file()] })
+        expect(r.isError).toBe(true)
+        expect(r.text).toStartWith('reply failed')
+        expect(r.text).not.toMatch(NOTE)
+        expect(unconfirmedFiles().length).toBe(before)
+      })
+    }
+  }
+})
+
+describe('OB-04: the photo of an unconfirmed send is kept beside its line', () => {
+  for (const mode of ['504', 'throw'] as const) {
+    test(`${mode} → one line, one file with the same bytes, 0600; the error names the text that went out`, async () => {
+      const files = unconfirmedFiles()
+      const lines = unconfirmedLines().length
+      setFail({ sendPhoto: { mode } })
+      const r = await reply({ text: 'график', files: [photo] })
+      expect(r.sent.map(s => s.method)).toEqual(['sendMessage', 'sendPhoto'])
+      expect(r.isError).toBe(true)
+      expect(r.text).toStartWith('reply failed')
+      expect(r.text).toMatch(NOTE)
+      const textId = outLines().filter(l => l.text === 'график').at(-1).msg_id
+      expect(r.text).toContain(`ids: ${textId}`)
+      const added = unconfirmedLines().slice(lines)
+      expect(added.length).toBe(1)
+      expect(Object.keys(added[0])).toEqual(['ts', 'chat_id', 'direction', 'via', 'outcome', 'error_class', 'kind', 'text'])
+      expect(added[0].kind).toBe('photo')
+      const name = `unconfirmed-${added[0].ts.replace(/\D/g, '')}.PNG`
+      expect(unconfirmedFiles().filter(n => !files.includes(n))).toEqual([name])
+      const p = join(archive, String(OWNER), 'files', name)
+      expect(readFileSync(p).equals(readFileSync(photo))).toBe(true)
+      expect(statSync(p).mode & 0o777).toBe(0o600)
+    })
+  }
+
+  test('a document with 504 → its line, no file', async () => {
+    const files = filesOf()
+    setFail({ sendDocument: { mode: '504' } })
+    const r = await reply({ text: 'док', files: [pdf] })
+    expect(r.text).toStartWith('reply failed')
+    expect(r.text).toMatch(NOTE)
+    expect(unconfirmedLines().at(-1).kind).toBe('document')
+    expect(filesOf()).toEqual(files)
+  })
+
+  test('a confirmed photo → kept under its id as today, no unconfirmed file', async () => {
+    const before = unconfirmedFiles()
+    setFail({})
+    const r = await reply({ text: 'ок', files: [photo] })
+    expect(r.isError, r.text).toBe(false)
+    const id = r.text.match(/ids: [0-9]+, ([0-9]+)/)![1]
+    await until(() => filesOf().includes(`${id}.jpg`), 'the confirmed photo is kept')
+    expect(unconfirmedFiles()).toEqual(before)
+  })
+
+  test('the source is gone at copy time → the line, one closed stderr line, the same tool error', async () => {
+    const gone = join(dir, 'gone-secret-name.png')
+    writeFileSync(gone, 'x')
+    const files = unconfirmedFiles()
+    const lines = unconfirmedLines().length
+    setFail({ sendPhoto: { mode: '504', rm: gone } })
+    const r = await reply({ text: 'пропал', files: [gone] })
+    expect(r.text).toMatch(NOTE)
+    expect(unconfirmedLines().length).toBe(lines + 1)
+    expect(unconfirmedFiles()).toEqual(files)
+    const errs = r.err.split('\n').filter(l => l.includes('tg-out-store'))
+    expect(errs.length, r.err).toBe(1)
+    expect(Object.keys(JSON.parse(errs[0])).sort()).toEqual(['action_taken', 'component', 'error_class', 'ts'])
+    expect(errs[0]).not.toContain('gone-secret-name')
   })
 })

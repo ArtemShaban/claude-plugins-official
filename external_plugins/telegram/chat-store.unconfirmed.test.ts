@@ -8,10 +8,11 @@
  * the real ~/Workspace or ~/.claude is touched.
  */
 import { describe, test, expect, beforeEach, afterEach } from 'bun:test'
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'fs'
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from 'fs'
 import { join } from 'path'
 import { tmpdir } from 'os'
-import { createOutStore, unconfirmedErrorClass, unconfirmedFilePath } from './chat-store'
+import { GrammyError, HttpError } from 'grammy'
+import { createOutStore, isUnknownOutcome, keptFilesDir, rememberPhotoSource, unconfirmedErrorClass, unconfirmedFilePath, unconfirmedPhotoName } from './chat-store'
 import { archiveChatDir } from './tg-archive'
 import { secretaryRoot } from './secretary'
 import { samDataDir } from './voice-delivery'
@@ -159,5 +160,79 @@ describe('AC 6 — the transformer stores a send with an unknown outcome', () =>
     expect(unconfirmedErrorClass(httpError(new SyntaxError('x')))).toBe('net_SyntaxError')
     expect(unconfirmedErrorClass(httpError(Object.assign(new Error('x'), { name: 'TimeoutError' })))).toBe('timeout')
     expect(unconfirmedErrorClass(httpError(Object.assign(new Error('x'), { name: 'AbortError' })))).toBe('net_AbortError')
+  })
+})
+
+// spec sam-data dev/analysis/2026-12-23-tg-504-resend-spec.md §3 criterion 2 (OB-01): one rule for the re-send and the line.
+describe('isUnknownOutcome — the real grammY error shapes, and the transformer agrees', () => {
+  const refused = (code: number) => ({ ok: false, error_code: code, description: 'x' })
+  const net = (cause: unknown) => new HttpError("Network request for 'sendMessage' failed!", cause as Error)
+  const coded = (code: string) => net(Object.assign(new TypeError('x'), { code }))
+  // [name, what the API call ends with (a response or a thrown error), unknown?]
+  const CASES: [string, unknown, boolean][] = [
+    ['JSON 504', refused(504), true],
+    ['non-JSON 502', net(new SyntaxError('Failed to parse JSON')), true],
+    ['connection reset', coded('ECONNRESET'), true],
+    ['grammY timeout', net(new Error("Request to 'sendMessage' timed out after 500 seconds")), true],
+    ['400', refused(400), false],
+    ['403', refused(403), false],
+    ['429', refused(429), false],
+    ['connection refused', coded('ConnectionRefused'), false],
+    ['DNS failure', coded('ENOTFOUND'), false],
+    ['a plain error of our own code', new TypeError('x is undefined'), false],
+  ]
+  for (const [name, end, unknown] of CASES) {
+    test(`${name} → ${unknown ? 'unknown, one line' : 'not unknown, no line'}`, async () => {
+      const thrown = end instanceof Error
+      const err = thrown ? end : new GrammyError("Call to 'sendMessage' failed!", end as any, 'sendMessage', {})
+      expect(isUnknownOutcome(err)).toBe(unknown)
+      await call(store(), async () => { if (thrown) throw end; return end }, 'sendMessage', { chat_id: OWNER, text: 'x' }).catch(() => {})
+      expect(unconfirmed(archive, OWNER).length).toBe(unknown ? 1 : 0)
+    })
+  }
+  test('nothing thrown at all is not an unknown outcome', () => {
+    for (const v of [undefined, null, 'x', {}]) expect(isUnknownOutcome(v)).toBe(false)
+  })
+})
+
+describe('OB-04, OB-05: the photo of an unconfirmed send', () => {
+  const gateway = { ok: false, error_code: 504, description: 'Gateway Timeout' }
+  const send = (s: ReturnType<typeof store>, chat: string, extra: object = {}) => {
+    const src = join(home, 'pic.jp-g')
+    if (!existsSync(src)) writeFileSync(src, 'PHOTO')
+    const photo = {}
+    rememberPhotoSource(photo, src)
+    return call(s, async () => gateway, 'sendPhoto', { chat_id: chat, photo, ...extra })
+  }
+
+  test('a chat outside the archive (D-520) → no line, no folder, no file; an allowed chat → both', async () => {
+    const s = store({ allows: c => c === OWNER })
+    expect(await send(s, STRANGER)).toBe(gateway)
+    expect(existsSync(archiveChatDir(archive, STRANGER))).toBe(false)
+    await send(s, OWNER)
+    expect(readdirSync(keptFilesDir(archive, OWNER))).toEqual([unconfirmedPhotoName(unconfirmed(archive, OWNER)[0].ts, 'a.jpg')])
+  })
+
+  test('a photo nobody remembered (first talk) → the line only', async () => {
+    await call(store(), async () => gateway, 'sendPhoto', { chat_id: OWNER, photo: {} })
+    expect(unconfirmed(archive, OWNER).length).toBe(1)
+    expect(existsSync(keptFilesDir(archive, OWNER))).toBe(false)
+  })
+
+  test('`files` is a link → nothing is written through it, the line stays, one closed stderr line', async () => {
+    const outside = join(home, 'outside')
+    mkdirSync(outside)
+    mkdirSync(archiveChatDir(archive, OWNER), { recursive: true })
+    symlinkSync(outside, keptFilesDir(archive, OWNER))
+    expect(await send(store(), OWNER)).toBe(gateway)
+    expect(readdirSync(outside)).toEqual([])
+    expect(unconfirmed(archive, OWNER).length).toBe(1)
+    expect(logs.map(l => JSON.parse(l).error_class)).toEqual(['unsafe_path'])
+  })
+
+  test('the name: digits of ts, the source extension as letters and digits, `bin` without one', () => {
+    expect(unconfirmedPhotoName(START.toISOString(), '/a/b.PNG')).toBe('unconfirmed-20261205135650123.PNG')
+    expect(unconfirmedPhotoName(START.toISOString(), '/a/b.jp-g')).toBe('unconfirmed-20261205135650123.jpg')
+    expect(unconfirmedPhotoName(START.toISOString(), '/a/b')).toBe('unconfirmed-20261205135650123.bin')
   })
 })

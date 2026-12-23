@@ -81,6 +81,13 @@ Quick reference: IDs are **numeric user IDs** (get yours from [@userinfobot](htt
 | `secretary_watch` | This fork only: subscribe to / unsubscribe from a chat on the owner's secretary list (see «Secretary» below). |
 | `topic_watch` | This fork only: subscribe to / unsubscribe from one forum topic of a team group (`chat`, `topic`, `watch`); while subscribed, every archived message there except this bot's own and the owner's own `@` (which already wakes) sends one ids-only `event="topic"` wake. List: sam-data `state/tg-topic-watches.json`; no file = off. |
 
+A send whose outcome is unknown (HTTP 5xx, a network error, a timeout: Telegram may have created the message anyway) is
+never sent a second time by the plugin: no plain-text retry, no chunks after a table, no text + voice pair after a voice
+with a caption. `reply` then returns an error that says so, names the ids of the parts already delivered and tells the
+agent to ask the person before sending again; `edit_message` returns the plain error. Any other failure (a refused
+markup: HTTP 400) keeps those fallbacks. The scripted first talk still repeats its own screens. One rule:
+`isUnknownOutcome` in `chat-store.ts`.
+
 The plugin sends no typing indicator on receipt; in this fork "typing…" is driven from outside the plugin.
 
 ## «Да / Нет» buttons (this fork, D-890)
@@ -274,6 +281,9 @@ stderr line, delivery unchanged.
   sibling `<root>/<chat>/<YYYY-MM>.unconfirmed.jsonl` (month of the attempt start): `ts` (attempt
   start), `chat_id`, `direction:"out"`, `via`, `outcome:"unknown"`, `error_class` (`http_<code>` |
   `net_<Name>` | `timeout`), `kind`, `text` — no `msg_id` or `file_id`, since the message may not exist.
+  A photo the `reply` tool sent this way is copied beside its line as
+  `<root>/<chat>/files/unconfirmed-<the line's ts, digits only>.<source extension>` (0600): line first,
+  then file, no line → no file; a failed copy is one stderr JSON line. Other files are not copied.
   Same chat membership, `start=<INVITE>` redaction, dirs and 0600 as the out line. 4xx (incl. 429),
   could-not-connect (refused, DNS) and edits write nothing; the caller still gets the same error or
   response. A write error is one stderr JSON line

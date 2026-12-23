@@ -12,7 +12,8 @@
 //    store's own redactor). Every out call, archived or not, also leaves one
 //    value-free line in the sent log (§1b, D-1191).
 //    A send* whose outcome is UNKNOWN (HTTP 5xx, a network error, a timeout: Telegram often creates the
-//    message anyway) leaves one line in the sibling <chat>/<YYYY-MM>.unconfirmed.jsonl (§1c).
+//    message anyway) leaves one line in the sibling <chat>/<YYYY-MM>.unconfirmed.jsonl (§1c), and the reply
+//    tool's photo is copied beside it, into <chat>/files/unconfirmed-<ts digits>.<ext>.
 // 2. Kept files. keep() saves a Telegram file to <root>/<chat>/files/<msg_id>.<ext>
 //    (idempotent, ≤ 20 MB, tmp + rename, 0600). Never throws.
 // 3. Start-up catch-up: kept files for stored lines of the last 90 days, and one
@@ -20,8 +21,8 @@
 //
 // Pure fs + injected effects (the Bot API download is server.ts's), so it is unit-testable.
 
-import { appendFileSync, chmodSync, closeSync, existsSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, renameSync, unlinkSync, writeFileSync, writeSync } from 'fs'
-import { join } from 'path'
+import { appendFileSync, chmodSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'fs'
+import { extname, join } from 'path'
 import { randomBytes } from 'crypto'
 import type { Transformer } from 'grammy'
 import { archiveChatDir, ensureChatDir, outFilePath, type ArchiveLine } from './tg-archive'
@@ -211,6 +212,20 @@ function causeOf(err: unknown): unknown {
   return inner ?? err
 }
 
+const isServerError = (code: unknown): boolean => Number.isInteger(code) && (code as number) >= 500 && (code as number) <= 599
+
+/**
+ * THE rule (spec sam-data dev/analysis/2026-12-23-tg-504-resend-spec.md §2.1): may Telegram have carried this failed
+ * call out all the same? Yes for HTTP 5xx, a network error, a timeout; no for any 4xx (429 too), «could not connect»
+ * and an error of our own code, which is thrown before the request. The transformer below writes an unconfirmed line,
+ * and the reply tool does not send a second time, exactly when this is true. Reads grammY's two error shapes by name.
+ */
+export function isUnknownOutcome(err: unknown): boolean {
+  const e = err as { name?: unknown; error_code?: unknown } | null | undefined
+  if (e?.name === 'GrammyError') return isServerError(e.error_code)
+  return e?.name === 'HttpError' && !CONNECT_FAILED.has(errorClassOf(causeOf(err)))
+}
+
 export function unconfirmedErrorClass(err: unknown): string {
   const cause = causeOf(err) as { name?: unknown; message?: unknown } | null
   if (cause?.name === 'TimeoutError') return 'timeout'
@@ -252,6 +267,21 @@ export function unconfirmedLineFor(method: string, payload: unknown, start: Date
   }
 }
 
+/**
+ * The local file of a photo the reply tool is about to send, keyed by the very InputFile handed to sendPhoto (as
+ * richOriginal above), so the photo of an unconfirmed send can be kept: Telegram gave no file_id to download it by.
+ * Owner (tg 59829): «2 -ок» to «сохраняю и фото. Для архива, не для дублей».
+ */
+const photoSource = new WeakMap<object, string>()
+export function rememberPhotoSource(photo: object, path: string): void {
+  photoSource.set(photo, path)
+}
+
+/** Never starts with a message id, so the readers of `<msg_id>.<ext>` do not take it for a confirmed file. */
+export function unconfirmedPhotoName(ts: string, source: string): string {
+  return `unconfirmed-${ts.replace(/\D/g, '')}.${safeExt(extname(source))}`
+}
+
 export type OutStoreDeps = {
   /** undefined → that store is off (no sam-data folder). */
   roots: { archive?: string; business?: string }
@@ -290,6 +320,14 @@ export function createOutStore(deps: OutStoreDeps): { transformer: Transformer }
       if (!root) return
       if (!u.business && deps.archiveAllows && !deps.archiveAllows(u.line.chat_id)) return
       appendChatLine(root, u.line.chat_id, unconfirmedFilePath(root, u.line.chat_id, u.line.ts), u.line)
+      const photo = method === 'sendPhoto' ? (payload as { photo?: unknown } | null)?.photo : undefined
+      const source = typeof photo === 'object' && photo !== null ? photoSource.get(photo) : undefined
+      if (source === undefined) return
+      try {
+        writeKept(privateFilesDir(root, u.line.chat_id), unconfirmedPhotoName(u.line.ts, source), readFileSync(source))
+      } catch (err) {
+        storeError(err, 'photo of an unconfirmed send not kept, its line is')
+      }
     } catch (err) {
       storeError(err, `unconfirmed line not written (${method})`)
     }
@@ -303,7 +341,7 @@ export function createOutStore(deps: OutStoreDeps): { transformer: Transformer }
     } catch (err) {
       if (out) {
         sentFailed(method, payload, `call-failed:${errorClassOf(err)}`)
-        if (!CONNECT_FAILED.has(errorClassOf(causeOf(err)))) storeUnconfirmed(method, payload, start!, unconfirmedErrorClass(err))
+        if (isUnknownOutcome(err)) storeUnconfirmed(method, payload, start!, unconfirmedErrorClass(err))
       }
       throw err
     }
@@ -311,7 +349,7 @@ export function createOutStore(deps: OutStoreDeps): { transformer: Transformer }
     if (!(res as { ok?: unknown })?.ok) {
       const code = (res as { error_code?: unknown })?.error_code
       sentFailed(method, payload, `not-ok:${Number.isInteger(code) ? code : 'unknown'}`)
-      if (Number.isInteger(code) && (code as number) >= 500 && (code as number) <= 599) storeUnconfirmed(method, payload, start!, `http_${code}`)
+      if (isServerError(code)) storeUnconfirmed(method, payload, start!, `http_${code}`)
       return res
     }
     let lines: ReturnType<typeof outLinesFor> = []
@@ -415,6 +453,25 @@ export function privateFilesDir(root: string, chatId: string): string {
   return files
 }
 
+/** A file extension (with or without its dot) as letters and digits only. */
+function safeExt(ext: string): string {
+  return ext.replace(/[^a-zA-Z0-9]/g, '').slice(0, 10) || 'bin'
+}
+
+/** Bytes → <dir>/<name>, 0600, tmp + rename. `dir` = privateFilesDir's result. Throws on a real fs failure. */
+function writeKept(dir: string, name: string, bytes: Uint8Array): string {
+  const final = join(dir, name)
+  const tmp = join(dir, `.${name}.${process.pid}.${randomBytes(6).toString('hex')}.tmp`)
+  try {
+    writeFileSync(tmp, bytes, { mode: 0o600, flag: 'wx' })
+    renameSync(tmp, final)
+  } catch (err) {
+    try { unlinkSync(tmp) } catch {}
+    throw err
+  }
+  return final
+}
+
 /** His own voice and photo in a bot chat: delivery already keeps them (inbox + owner-log-media, D-197). */
 export function isOwnDeliveredMedia(kind: string, senderId: string, ownerId: string | undefined): boolean {
   return ownerId != null && senderId === ownerId && (kind === 'voice' || kind === 'photo')
@@ -479,21 +536,7 @@ export function createKeeper(deps: { download: Download; log: (line: string) => 
         return undefined
       }
       const dir = privateFilesDir(root, chatId) // r2 f14/n2: bytes only into real store dirs
-      const ext =got.ext.replace(/[^a-zA-Z0-9]/g, '').slice(0, 10) || 'bin'
-      const final = join(dir, `${msgId}.${ext}`)
-      const tmp = join(dir, `.${msgId}.${process.pid}.${randomBytes(6).toString('hex')}.tmp`)
-      const fd = openSync(tmp, 'wx', 0o600)
-      try {
-        writeSync(fd, got.bytes)
-      } finally {
-        closeSync(fd)
-      }
-      try {
-        renameSync(tmp, final)
-      } catch (err) {
-        try { unlinkSync(tmp) } catch {}
-        throw err
-      }
+      const final = writeKept(dir, `${msgId}.${safeExt(got.ext)}`, got.bytes)
       clearMissing(root, chatId, msgId) // a later success: bytes, no reason left
       return final
     } catch (err) {
