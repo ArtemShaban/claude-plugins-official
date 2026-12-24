@@ -12,9 +12,12 @@
  *
  * Second half: no hidden second send after an unknown outcome, and the photo of an unconfirmed send is kept. Spec:
  * sam-data dev/analysis/2026-12-23-tg-504-resend-spec.md §3. Owner (tg 59829): «1 - ок / 2 -ок».
+ *
+ * Last part: 2+ pictures of one reply go as an album. Spec: sam-data dev/specs/2026-12-24-tg-reply-album-spec.md §3
+ * AC-1 … AC-7. Owner (tg 63044): «Присылай такие фотки альбомов».
  */
 import { describe, test, expect, beforeAll, afterAll } from 'bun:test'
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'fs'
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, truncateSync, writeFileSync } from 'fs'
 import { join } from 'path'
 import { tmpdir } from 'os'
 import { SAMPLE_A, SAMPLE_B, SAMPLE_C, SAMPLE_PROBE } from './rich-table.fixtures'
@@ -144,18 +147,23 @@ const fake = async (url: any, init?: any) => {
   if (String(url).includes('/file/bot')) return new Response('KEPT')
   const method = String(url).split('/').pop()!
   let payload: any = {}
+  const uploads: Record<string, string> = {} // attach id → file name
   if (init?.body != null && typeof init.body !== 'string') {
     // An upload: read the multipart stream to its end, as Telegram would, and take the plain fields.
     let body = ''
     for await (const c of init.body) body += Buffer.from(c).toString('latin1')
     for (const m of body.matchAll(/name="(\\w+)"\\r\\n\\r\\n([^\\r]*)/g)) payload[m[1]] = Buffer.from(m[2], 'latin1').toString('utf8')
+    for (const m of body.matchAll(/name="(\\w+)";filename=([^\\r]*)/g)) uploads[m[1]] = m[2]
   } else try { payload = JSON.parse(init?.body ?? '{}') } catch {}
   let result: unknown = true
   if (method === 'getMe') result = { id: 1, is_bot: true, first_name: 'bot', username: 'test_bot' }
   else if (method === 'getUpdates') { await new Promise(r => setTimeout(r, 200)); result = existsSync(UPDATES) ? JSON.parse(readFileSync(UPDATES, 'utf8')) : []; if ((result as any[]).length) unlinkSync(UPDATES) }
   else if (method === 'getFile') result = { file_id: payload.file_id, file_unique_id: 'u', file_size: 4, file_path: 'photos/f.jpg' }
   else if (method.startsWith('send') || method === 'editMessageText' || method === 'answerCallbackQuery') {
-    appendFileSync(LOG, JSON.stringify({ method, text: payload.text ?? null, rich_message: payload.rich_message ?? null, parse_mode: payload.parse_mode ?? null, reply_markup: payload.reply_markup ?? null, reply_parameters: payload.reply_parameters ?? null, message_thread_id: payload.message_thread_id ?? null }) + '\\n')
+    const media = typeof payload.media === 'string' ? JSON.parse(payload.media) : [] // an album's items
+    const files = (method === 'sendMediaGroup' ? media.map((m: any) => m.media) : [payload.photo ?? payload.document])
+      .filter((a: any) => typeof a === 'string').map((a: string) => uploads[a.replace('attach://', '')])
+    appendFileSync(LOG, JSON.stringify({ method, files, media_types: media.map((m: any) => m.type), disable_notification: payload.disable_notification ?? null, text: payload.text ?? null, rich_message: payload.rich_message ?? null, parse_mode: payload.parse_mode ?? null, reply_markup: payload.reply_markup ?? null, reply_parameters: payload.reply_parameters ?? null, message_thread_id: payload.message_thread_id ?? null }) + '\\n')
     const fails = existsSync(MODE) ? JSON.parse(readFileSync(MODE, 'utf8')) : {}
     const fail = fails[method]
     if (fail && fail.after > 0) {
@@ -174,6 +182,7 @@ const fake = async (url: any, init?: any) => {
     // A rich message comes back with rich_message and NO text (Bot API 10.1).
     result = method === 'sendRichMessage' ? { ...base, rich_message: { blocks: [] } }
       : method === 'sendPhoto' ? { ...base, photo: [{ file_id: 'P1' }] }
+      : method === 'sendMediaGroup' ? media.map((_: any, i: number) => ({ ...base, message_id: i ? next++ : base.message_id, media_group_id: 'g', photo: [{ file_id: 'P' + i }] }))
       : method === 'sendVoice' ? { ...base, voice: { file_id: 'V1' }, caption: payload.caption }
       : { ...base, text: payload.text }
   }
@@ -605,5 +614,162 @@ describe('OB-04: the photo of an unconfirmed send is kept beside its line', () =
     expect(errs.length, r.err).toBe(1)
     expect(Object.keys(JSON.parse(errs[0])).sort()).toEqual(['action_taken', 'component', 'error_class', 'ts'])
     expect(errs[0]).not.toContain('gone-secret-name')
+  })
+})
+
+// ── 2+ pictures of one reply = an album (spec 2026-12-24-tg-reply-album) ───────────────────────────────────────
+
+describe('album: 2+ pictures of one reply', () => {
+  const pics: string[] = []
+  let html: string
+  const names = (from: number, to: number) => Array.from({ length: to - from }, (_, i) => `p${from + i + 1}.png`)
+  /** The picture and document sends, as [method, file names]; the text before them is checked to be there. */
+  const fileSends = (r: ToolResult) => {
+    expect(r.sent[0].method).toBe('sendMessage')
+    return r.sent.slice(1).map(s => [s.method, s.files])
+  }
+  const idsOf = (r: ToolResult) => r.text.match(/^sent [0-9]+ parts \(ids: ([0-9, ]+)\)$/)![1].split(', ').map(Number)
+
+  beforeAll(() => {
+    for (let i = 1; i <= 12; i++) {
+      pics.push(join(dir, `p${i}.png`))
+      writeFileSync(pics[i - 1], `PICTURE ${i}`)
+    }
+    html = join(dir, 'page.html')
+    writeFileSync(html, '<p>')
+  })
+
+  test('AC-1 text + 3 pictures → the text, one album in `files` order, four ids in that order', async () => {
+    setFail({})
+    const three = [pics[2], pics[0], pics[1]]
+    const r = await reply({ text: 'альбом', files: three })
+    expect(r.isError, r.text).toBe(false)
+    expect(fileSends(r)).toEqual([['sendMediaGroup', ['p3.png', 'p1.png', 'p2.png']]])
+    expect(r.sent[1].media_types).toEqual(['photo', 'photo', 'photo'])
+    const ids = idsOf(r)
+    expect(ids).toEqual([ids[0], ids[0] + 1, ids[0] + 2, ids[0] + 3])
+    expect(ids.slice(1).map(id => outLines().find(l => l.msg_id === id)?.file_id)).toEqual(['P0', 'P1', 'P2'])
+  })
+
+  const COUNTS: [number, [string, string[]][]][] = [
+    [1, [['sendPhoto', names(0, 1)]]],
+    [2, [['sendMediaGroup', names(0, 2)]]],
+    [10, [['sendMediaGroup', names(0, 10)]]],
+    [11, [['sendMediaGroup', names(0, 10)], ['sendPhoto', names(10, 11)]]],
+    [12, [['sendMediaGroup', names(0, 10)], ['sendMediaGroup', names(10, 12)]]],
+  ]
+  for (const [n, want] of COUNTS) {
+    test(`AC-2 ${n} picture(s)`, async () => {
+      setFail({})
+      const r = await reply({ text: 'счёт', files: pics.slice(0, n) })
+      expect(fileSends(r)).toEqual(want)
+      expect(idsOf(r).length).toBe(n + 1)
+    })
+  }
+
+  test('AC-3 mixed files: the album stands where its first picture stood', async () => {
+    setFail({})
+    const [a, b] = pics
+    const album = ['sendMediaGroup', ['p1.png', 'p2.png']]
+    const doc = ['sendDocument', ['doc.pdf']]
+    expect(fileSends(await reply({ text: 'м', files: [html, a, b] }))).toEqual([['sendDocument', ['page.html']], album])
+    expect(fileSends(await reply({ text: 'м', files: [a, b, pdf] }))).toEqual([album, doc])
+    expect(fileSends(await reply({ text: 'м', files: [a, pdf, b] }))).toEqual([album, doc])
+    expect(fileSends(await reply({ text: 'м', files: [a, pdf] }))).toEqual([['sendPhoto', ['p1.png']], doc])
+  })
+
+  test('AC-4 topic, reply_to and silent ride on the album; without them it has none; replyToMode off → no reply_to', async () => {
+    setFail({})
+    const files = pics.slice(0, 2)
+    const carried = (r: ToolResult) => {
+      const s = r.sent.find(x => x.method === 'sendMediaGroup')
+      return [s.message_thread_id, s.reply_parameters, s.disable_notification].map(v => (v == null ? null : JSON.parse(v)))
+    }
+    const all = { text: 'т', files, message_thread_id: '7', reply_to: '42', silent: true }
+    expect(carried(await reply(all))).toEqual([7, { message_id: 42 }, true])
+    expect(carried(await reply({ text: 'т', files }))).toEqual([null, null, null])
+    const accessFile = join(dir, 'state', 'access.json')
+    const access = readFileSync(accessFile, 'utf8')
+    writeFileSync(accessFile, JSON.stringify({ ...JSON.parse(access), replyToMode: 'off' }))
+    try {
+      expect(carried(await reply(all))).toEqual([7, null, true])
+    } finally {
+      writeFileSync(accessFile, access)
+    }
+  })
+
+  for (const mode of ['400', '429', 'refused'] as const) {
+    test(`AC-5 album refused (${mode}) → each of its pictures once, in order; a success with all ids`, async () => {
+      const lines = unconfirmedLines().length
+      setFail({ sendMediaGroup: { mode } })
+      const r = await reply({ text: 'отказ', files: pics.slice(0, 3) })
+      expect(r.isError, r.text).toBe(false)
+      expect(fileSends(r)).toEqual([['sendMediaGroup', names(0, 3)], ...names(0, 3).map(n => ['sendPhoto', [n]])])
+      expect(idsOf(r).length).toBe(4)
+      expect(unconfirmedLines().length).toBe(lines)
+    })
+  }
+
+  test('AC-5 the first album refused, the second goes as an album', async () => {
+    setFail({ sendMediaGroup: { mode: '400' } })
+    const r = await reply({ text: 'отказ', files: pics })
+    expect(r.isError, r.text).toBe(false)
+    expect(fileSends(r)).toEqual([['sendMediaGroup', names(0, 10)], ...names(0, 10).map(n => ['sendPhoto', [n]]), ['sendMediaGroup', names(10, 12)]])
+    expect(idsOf(r).length).toBe(13)
+  })
+
+  for (const mode of ['504', 'throw'] as const) {
+    test(`AC-6 album with an unknown outcome (${mode}) → no second send, the note, a line and a kept file per picture`, async () => {
+      const files = unconfirmedFiles()
+      const lines = unconfirmedLines().length
+      setFail({ sendMediaGroup: { mode } })
+      const text = `обрыв ${mode}`
+      const r = await reply({ text, files: [...pics.slice(0, 3), pdf] })
+      expect(fileSends(r)).toEqual([['sendMediaGroup', names(0, 3)]])
+      expect(r.isError).toBe(true)
+      expect(r.text).toMatch(NOTE)
+      expect(r.text).toContain(`(ids: ${outLines().find(l => l.text === text).msg_id})`)
+      const added = unconfirmedLines().slice(lines)
+      expect(added.map(l => l.kind)).toEqual(['photo', 'photo', 'photo'])
+      expect(new Set(added.map(l => l.error_class)).size).toBe(1)
+      const t0 = Date.parse(added[0].ts)
+      expect(added.map(l => Date.parse(l.ts) - t0)).toEqual([0, 1, 2])
+      const kept = added.map(l => `unconfirmed-${l.ts.replace(/\D/g, '')}.png`)
+      expect(unconfirmedFiles().filter(n => !files.includes(n))).toEqual(kept)
+      kept.forEach((n, i) => {
+        const p = join(archive, String(OWNER), 'files', n)
+        expect(readFileSync(p, 'utf8')).toBe(`PICTURE ${i + 1}`)
+        expect(statSync(p).mode & 0o777).toBe(0o600)
+      })
+    })
+  }
+
+  test('AC-6 one source gone at copy time → every line, the other copies', async () => {
+    const gone = join(dir, 'gone.png')
+    writeFileSync(gone, 'x')
+    const files = unconfirmedFiles().length
+    const lines = unconfirmedLines().length
+    setFail({ sendMediaGroup: { mode: '504', rm: gone } })
+    const r = await reply({ text: 'пропал один', files: [gone, pics[0], pics[1]] })
+    expect(r.text).toMatch(NOTE)
+    expect(unconfirmedLines().length).toBe(lines + 3)
+    expect(unconfirmedFiles().length).toBe(files + 2)
+  })
+
+  test('AC-7 a forbidden or an oversized file anywhere in `files` → nothing is sent', async () => {
+    setFail({})
+    const secret = join(dir, 'state', 'own.png')
+    writeFileSync(secret, 'x')
+    const big = join(dir, 'big.png')
+    writeFileSync(big, '')
+    truncateSync(big, 50 * 1024 * 1024 + 1)
+    for (const [bad, why] of [[secret, /refusing to send/], [big, /file too large/]] as const) {
+      for (const files of [[bad, pics[0], pics[1]], [pics[0], bad, pics[1]], [pics[0], pics[1], bad]]) {
+        const r = await reply({ text: 'нельзя', files })
+        expect(r.isError).toBe(true)
+        expect(r.text).toMatch(why)
+        expect(r.sent).toEqual([])
+      }
+    }
   })
 })

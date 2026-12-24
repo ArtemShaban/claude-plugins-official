@@ -1034,6 +1034,8 @@ function chunk(text: string, limit: number, mode: 'length' | 'newline'): string[
 // .jpg/.jpeg/.png/.gif/.webp go as photos (Telegram compresses + shows inline);
 // everything else goes as documents (raw file, no compression).
 const PHOTO_EXTS = new Set(['.jpg', '.jpeg', '.png', '.gif', '.webp'])
+const isPicture = (f: string): boolean => PHOTO_EXTS.has(extname(f).toLowerCase())
+const ALBUM_MAX = 10 // Bot API sendMediaGroup: 2-10 items
 
 const mcp = new Server(
   { name: 'telegram', version: '1.0.0' },
@@ -1158,7 +1160,7 @@ mcp.setRequestHandler(ListToolsRequestSchema, async () => ({
           files: {
             type: 'array',
             items: { type: 'string' },
-            description: 'Absolute file paths to attach. Images send as photos (inline preview); other types as documents. Max 50MB each.',
+            description: 'Absolute file paths to attach. One image sends as a photo (inline preview); 2+ images arrive as one album, up to ten in each; other types as separate documents. Max 50MB each.',
           },
           format: {
             type: 'string',
@@ -1549,23 +1551,44 @@ mcp.setRequestHandler(CallToolRequestSchema, async req => {
 
           // Files go as separate messages (Telegram doesn't mix text+file in one
           // sendMessage call). Thread under reply_to if present.
-          for (const f of files) {
-            const ext = extname(f).toLowerCase()
+          const fileOpts = {
+            ...threadOpt,
+            ...(reply_to != null && replyMode !== 'off'
+              ? { reply_parameters: { message_id: reply_to } }
+              : {}),
+          }
+          const photoInput = (f: string): InputFile => {
             const input = new InputFile(f)
-            const opts = {
-              ...threadOpt,
-              ...(reply_to != null && replyMode !== 'off'
-                ? { reply_parameters: { message_id: reply_to } }
-                : {}),
+            rememberPhotoSource(input, f)
+            return input
+          }
+          const sendFile = async (f: string): Promise<void> => {
+            const sent = isPicture(f)
+              ? await bot.api.sendPhoto(chat_id, photoInput(f), fileOpts)
+              : await bot.api.sendDocument(chat_id, new InputFile(f), fileOpts)
+            sentIds.push(sent.message_id)
+          }
+          // 2+ pictures go as albums, where the first of them stood (owner tg 63044; spec sam-data
+          // dev/specs/2026-12-24-tg-reply-album-spec.md §2). One bad picture makes Telegram refuse the whole album:
+          // then its pictures go one by one. An unknown outcome → the error goes up, the album may have arrived.
+          const pictures = files.filter(isPicture)
+          const sendPictures = async (): Promise<void> => {
+            for (let i = 0; i < pictures.length; i += ALBUM_MAX) {
+              const album = pictures.slice(i, i + ALBUM_MAX)
+              if (album.length > 1) try {
+                const sent = await bot.api.sendMediaGroup(chat_id, album.map(f => ({ type: 'photo' as const, media: photoInput(f) })), fileOpts)
+                sentIds.push(...sent.map(m => m.message_id))
+                continue
+              } catch (err) {
+                if (isUnknownOutcome(err)) throw err
+              }
+              for (const f of album) await sendFile(f)
             }
-            if (PHOTO_EXTS.has(ext)) {
-              rememberPhotoSource(input, f)
-              const sent = await bot.api.sendPhoto(chat_id, input, opts)
-              sentIds.push(sent.message_id)
-            } else {
-              const sent = await bot.api.sendDocument(chat_id, input, opts)
-              sentIds.push(sent.message_id)
-            }
+          }
+          const firstPicture = files.findIndex(isPicture)
+          for (const [i, f] of files.entries()) {
+            if (!isPicture(f)) await sendFile(f)
+            else if (i === firstPicture) await sendPictures()
           }
 
           // Voice bubble (voice:true): the TEXT is already delivered above; this is

@@ -74,7 +74,7 @@ Quick reference: IDs are **numeric user IDs** (get yours from [@userinfobot](htt
 
 | Tool | Purpose |
 | --- | --- |
-| `reply` | Send to a chat. Takes `chat_id` + `text`, optionally `reply_to` (message ID) for native threading, `message_thread_id` (forum topic id from the inbound meta; omit for General / DM) and `files` (absolute paths) for attachments. Images (`.jpg`/`.png`/`.gif`/`.webp`) send as photos with inline preview; other types send as documents. Max 50MB each. Auto-chunks text; files send as separate messages after the text. Returns the sent message ID(s). |
+| `reply` | Send to a chat. Takes `chat_id` + `text`, optionally `reply_to` (message ID) for native threading, `message_thread_id` (forum topic id from the inbound meta; omit for General / DM) and `files` (absolute paths) for attachments. Images (`.jpg`/`.png`/`.gif`/`.webp`) send as photos with inline preview, 2+ of them as one album (up to ten in each, where the first one stood in `files`; an album Telegram refuses goes picture by picture); other types send as documents. Max 50MB each. Auto-chunks text; files send as separate messages after the text. Returns the sent message ID(s). |
 | `react` | Add an emoji reaction to a message by ID. **Only Telegram's fixed whitelist** is accepted (👍 👎 ❤ 🔥 👀 etc). |
 | `download_attachment` | Download a file of an inbound message (`attachment_file_id` from the inbound meta) to the local inbox; returns the path to Read. Telegram caps bot downloads at 20 MB. A voice the plugin is re-fetching itself (`voice_pending="1"`, see «Voice journal») is refused at once with a fixed error — its text comes as a late message. |
 | `edit_message` | Edit a message the bot previously sent. Useful for "working…" → result progress updates. Only works on the bot's own messages. |
@@ -288,6 +288,7 @@ stderr line, delivery unchanged.
   sibling `<root>/<chat>/<YYYY-MM>.unconfirmed.jsonl` (month of the attempt start): `ts` (attempt
   start), `chat_id`, `direction:"out"`, `via`, `outcome:"unknown"`, `error_class` (`http_<code>` |
   `net_<Name>` | `timeout`), `kind`, `text` — no `msg_id` or `file_id`, since the message may not exist.
+  An album writes one line of kind `photo` per picture, the `ts` of line N being the attempt start plus N ms.
   A photo the `reply` tool sent this way is copied beside its line as
   `<root>/<chat>/files/unconfirmed-<the line's ts, digits only>.<source extension>` (0600): line first,
   then file, no line → no file; a failed copy is one stderr JSON line. Other files are not copied.

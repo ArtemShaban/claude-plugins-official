@@ -12,8 +12,8 @@
 //    store's own redactor). Every out call, archived or not, also leaves one
 //    value-free line in the sent log (§1b, D-1191).
 //    A send* whose outcome is UNKNOWN (HTTP 5xx, a network error, a timeout: Telegram often creates the
-//    message anyway) leaves one line in the sibling <chat>/<YYYY-MM>.unconfirmed.jsonl (§1c), and the reply
-//    tool's photo is copied beside it, into <chat>/files/unconfirmed-<ts digits>.<ext>.
+//    message anyway) leaves one line in the sibling <chat>/<YYYY-MM>.unconfirmed.jsonl (§1c; an album: one
+//    line per picture), and the reply tool's photo is copied beside it, into <chat>/files/unconfirmed-<ts digits>.<ext>.
 // 2. Kept files. keep() saves a Telegram file to <root>/<chat>/files/<msg_id>.<ext>
 //    (idempotent, ≤ 20 MB, tmp + rename, 0600). Never throws.
 // 3. Start-up catch-up: kept files for stored lines of the last 90 days, and one
@@ -268,8 +268,8 @@ export function unconfirmedLineFor(method: string, payload: unknown, start: Date
 }
 
 /**
- * The local file of a photo the reply tool is about to send, keyed by the very InputFile handed to sendPhoto (as
- * richOriginal above), so the photo of an unconfirmed send can be kept: Telegram gave no file_id to download it by.
+ * The local file of a photo the reply tool is about to send, keyed by the very InputFile handed to sendPhoto or
+ * sendMediaGroup (as richOriginal above), so the photo of an unconfirmed send can be kept: Telegram gave no file_id to download it by.
  * Owner (tg 59829): «2 -ок» to «сохраняю и фото. Для архива, не для дублей».
  */
 const photoSource = new WeakMap<object, string>()
@@ -280,6 +280,21 @@ export function rememberPhotoSource(photo: object, path: string): void {
 /** Never starts with a message id, so the readers of `<msg_id>.<ext>` do not take it for a confirmed file. */
 export function unconfirmedPhotoName(ts: string, source: string): string {
   return `unconfirmed-${ts.replace(/\D/g, '')}.${safeExt(extname(source))}`
+}
+
+/**
+ * The sends one failed call stands for: an album (the reply tool sends albums of photos only) = one sendPhoto per
+ * picture, since each would have its own message id; the start of picture N is N ms later, so that the kept files,
+ * named by their line's ts, stay apart. Any other call = itself.
+ */
+function singleSends(method: string, payload: unknown, start: Date): { method: string; payload: unknown; start: Date }[] {
+  const media = method === 'sendMediaGroup' ? (payload as { media?: unknown } | null)?.media : undefined
+  if (!Array.isArray(media)) return [{ method, payload, start }]
+  return media.map((item: { media?: unknown; caption?: unknown }, i) => ({
+    method: 'sendPhoto',
+    payload: { ...(payload as object), photo: item?.media, caption: item?.caption },
+    start: new Date(start.getTime() + i),
+  }))
 }
 
 export type OutStoreDeps = {
@@ -310,8 +325,12 @@ export function createOutStore(deps: OutStoreDeps): { transformer: Transformer }
     const p = payload as { chat_id?: unknown; business_connection_id?: unknown } | null
     sent({ now: now(), method, msg_id: null, outcome, chatId: String(p?.chat_id ?? ''), business: p?.business_connection_id != null })
   }
-  // §1c: one unconfirmed line for a send* with an unknown outcome. Never throws (his channel: fail-open).
+  // §1c: one unconfirmed line for a send* with an unknown outcome, one per picture of an album. Never throws (his
+  // channel: fail-open).
   const storeUnconfirmed = (method: string, payload: unknown, start: Date, errorClass: string) => {
+    for (const s of singleSends(method, payload, start)) storeUnconfirmedOne(s.method, s.payload, s.start, errorClass)
+  }
+  const storeUnconfirmedOne = (method: string, payload: unknown, start: Date, errorClass: string) => {
     try {
       if (!method.startsWith('send')) return
       const u = unconfirmedLineFor(method, payload, start, errorClass)
