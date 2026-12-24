@@ -11,7 +11,7 @@ import { readFileSync, rmSync } from 'fs'
 import { join } from 'path'
 import { env } from 'process'
 import { DATA_NAME, type TalkData } from './first-talk'
-import { OWNER, fakeInstall, fakeTelegram, runTalk, until } from './first-talk.fake'
+import { OWNER, answerUntil, fakeInstall, fakeTelegram, nextQuestion, runTalk, until } from './first-talk.fake'
 
 const dir = env.FIRST_TALK_SKILL
 const file = dir ? readFileSync(join(dir, DATA_NAME), 'utf8') : ''
@@ -27,16 +27,12 @@ async function at(step: string, lang = 'ru') {
   const w = runTalk(place, tg)
   w.talk.begin()
   await until(() => tg.seen.some(m => m.rows != null))
-  for (const s of ['tg', 'location', step === 'S4b' ? 'trip' : 'live', 'next', 'cleaner']) {
-    if (w.state().step === step) break
-    if (s === 'location') await w.say('(location: -8.5, 115.2)', { kind: 'location' })
-    else await w.press(s)
-  }
+  await answerUntil(w, { S1: ['tg'], S4: ['location'], S4a: [step === 'S4b' ? 'trip' : 'live'], S5: ['next'], S6: ['cleaner'] }, step)
   expect(w.state()).toMatchObject({ step, open: true })
   const question = (id: string) => (data.screens[id].again ?? data.screens[id].messages.at(-1)!)[lang as 'ru']
   const asked = (id: string) => tg.seen.filter(m => m.text.endsWith(question(id))).length
   const sent = (text: string) => tg.seen.some(m => m.text === text)
-  return { ...w, tg, asked, sent }
+  return { ...w, tg, asked, sent, next: nextQuestion(data, step) }
 }
 
 describe.skipIf(!dir)('the real first-talk.json', () => {
@@ -51,18 +47,18 @@ describe.skipIf(!dir)('the real first-talk.json', () => {
   test.each(['Убуд', 'Jl. Raya Ubud 5'])('S4: «%s» is the place', async said => {
     const w = await at('S4')
     expect(await w.say(said)).toEqual({ consumed: true })
-    expect(w.state().step).toBe('S4a')
+    expect([w.state().step, w.next]).toEqual(['S4a', 'S4a'])
   })
 
   test.each([
     ['S4a', 'ru', 'Да'], ['S4a', 'ru', 'Нет'], ['S4a', 'ru', 'да, живу'], ['S4a', 'ru', 'живу здесь уже год'],
     ['S4a', 'en', 'Yes'], ['S4a', 'en', 'Yes I do'], ['S4a', 'id', 'Ya'],
     ['S4b', 'ru', 'на две недели'], ['S4b', 'ru', 'до пятницы'],
-  ])('%s (%s): «%s» is the answer → S5, asked once', async (step, lang, said) => {
+  ])('%s (%s): «%s» is the answer → the next question, asked once', async (step, lang, said) => {
     const w = await at(step, lang)
     expect(await w.say(said)).toEqual({ consumed: true })
-    expect(w.state().step).toBe('S5')
-    expect([w.asked(step), w.asked('S5')]).toEqual([1, 1])
+    expect(w.state().step).toBe(w.next)
+    expect([w.asked(step), w.asked(w.next)]).toEqual([1, 1])
   })
   test('S6a: «Ок» → one hand-over with those words, nobody woken before it', async () => {
     const w = await at('S6a')
@@ -93,7 +89,7 @@ describe.skipIf(!dir)('the real first-talk.json', () => {
     expect(w.state().step).toBe(step)
     expect(w.asked(step)).toBe(2)
     await w.say('да')
-    expect(w.state().step).toBe(step === 'S6a' ? 'done' : 'S5')
+    expect(w.state().step).toBe(w.next)
   })
 
   test.each([
@@ -120,7 +116,7 @@ describe.skipIf(!dir)('the real first-talk.json', () => {
     const w = await at('S1', lang)
     expect(await w.say(said)).toEqual({ consumed: true })
     expect(w.sent(hello)).toBe(true)
-    expect(w.state().step).toBe('S4')
+    expect(w.state().step).toBe(w.next)
   })
   test.each(['Аня, найди уборщицу', 'Не хочу, закажи такси'])('S1: «%s» → the agent, the step stays', async said => {
     const w = await at('S1')

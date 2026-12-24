@@ -5,7 +5,7 @@
  * STATE ISOLATION: HOME and TELEGRAM_STATE_DIR are fresh mkdtemp dirs; the token file is written there only.
  */
 import { afterAll, describe, expect, test } from 'bun:test'
-import { appendFileSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'fs'
+import { appendFileSync, existsSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'fs'
 import { join } from 'path'
 import { DATA_NAME, logPathOf } from './first-talk'
 import { OWNER, fakeInstall, until, type Made } from './first-talk.fake'
@@ -28,8 +28,9 @@ const FRIEND = 222222222
 const cleanup: (() => void)[] = []
 afterAll(() => { for (const c of cleanup.splice(0)) c() })
 
-function start(o: { token?: boolean; old?: boolean; data?: boolean; made?: Made } = {}) {
-  const at = fakeInstall(o.data === false ? {} : { [DATA_NAME]: JSON.stringify(DATA) }, 'en', {}, o.made)
+function start(o: { token?: boolean; old?: boolean; data?: boolean; made?: Made; slowStartMs?: number; picture?: boolean } = {}) {
+  const data = o.picture ? { ...DATA, screens: { ...DATA.screens, S1: { ...DATA.screens.S1, picture: t('assets/p.png') } } } : DATA
+  const at = fakeInstall(o.data === false ? {} : { [DATA_NAME]: JSON.stringify(data), 'assets/p.png': 'png' }, 'en', {}, o.made)
   const updates = join(at.home, 'updates.jsonl')
   const callsLog = join(at.home, 'calls.jsonl')
   const allowed = join(at.home, 'allowed')
@@ -55,6 +56,7 @@ const fake = async (url: any, init?: any) => {
   if (method !== 'getUpdates') appendFileSync(${JSON.stringify(callsLog)}, JSON.stringify({ at: Date.now(), url: u, method, ...p }) + '\\n')
   const no = (error_code: number, description: string) => new Response(JSON.stringify({ ok: false, error_code, description }), { status: error_code })
   if (!u.includes('/bot1:test/')) return no(404, 'Not Found')
+  if (method === 'getMe' || method === 'deleteWebhook') await new Promise(r => setTimeout(r, ${o.slowStartMs ?? 0}))
   let result: unknown = true
   if (method === 'getMe') result = { id: 1, is_bot: true, first_name: 'bot', username: 'test_bot' }
   else if (method === 'getUpdates') {
@@ -185,6 +187,25 @@ describe('a new install without a token', () => {
     // Both sides are in his archive (P4).
     const archive = join(s.data, 'state', 'tg-archive', OWNER)
     expect(readFileSync(join(archive, `${new Date().toISOString().slice(0, 7)}.jsonl`), 'utf8')).toContain('(location: 1, 2)')
+  }, 30000)
+
+  test('AC-P1, AC-P8: Telegram slow with getMe and deleteWebhook → greeted within 1 s of the token, once, kept once', async () => {
+    const s = start({ slowStartMs: 3000, picture: true })
+    await s.rpc('initialize', INIT)
+    s.allow()
+    s.giveToken()
+    const t0 = Date.now()
+    await until(() => s.sent().length === 1, 8000)
+    expect(Date.now() - t0).toBeLessThan(1000)
+    await until(() => s.calls().some(c => c.method === 'editMessageMedia'))
+    expect(s.calls().map(c => c.method).filter(m => !['getMe', 'deleteWebhook', 'getChat'].includes(m))).toEqual(['sendChatAction', 'sendMessage', 'setMyCommands', 'deleteMyCommands', 'editMessageMedia'])
+    for (let i = 0; i < 3; i++) s.say({ text: '/start' })
+    s.press('ft:S1:tg', 900) // taken only once polling is up, after both slow calls
+    await until(() => s.sent().length === 3, 12000)
+    expect(s.sent().map(c => c.text)).toEqual(['Hi. Name?', 'Nice, Maya!', 'Where?'])
+    const dir = join(s.data, 'state', 'tg-archive', OWNER)
+    const kept = readdirSync(dir).filter(n => n.endsWith('.out.jsonl')).map(n => readFileSync(join(dir, n), 'utf8')).join('').trim().split('\n').map(l => JSON.parse(l))
+    expect(kept.filter(l => l.msg_id === 900)).toEqual([expect.objectContaining({ chat_id: OWNER, direction: 'out', via: 'bot', kind: 'text', text: 'Hi. Name?' })])
   }, 30000)
 
   test('his own task: one wake, his message with the hand-over on it', async () => {

@@ -31,7 +31,7 @@ import { coreDirOf } from './yes-no'
 
 type Texts = Record<UiLang, string>
 export type TalkButton = {
-  /** 'telegram-name' = his first name from Telegram; no name → the button is left out. */
+  /** 'telegram-name' = his name as the installer wrote it, else from Telegram; no name → the button is left out. */
   label: Texts | 'telegram-name'
   /** An emoji before the label; a tick or the mark of a press takes its place. */
   icon?: string
@@ -159,6 +159,17 @@ export function isNew(home: string, ownerId: string, coreDir: string = coreDirOf
   return neverTalked(home, ownerId) && madeWithFirstTalk(coreDir)
 }
 
+/** His name from the line «Person» of sam-data laws.md, which the installer writes before the bot exists. A placeholder
+ * (the template's `<person's name>`, the installer's «Friend»), no line or no file → undefined, and Telegram is asked. */
+export function personName(home: string): string | undefined {
+  try {
+    const n = readFileSync(join(samDataDir(home), 'laws.md'), 'utf8').match(/^- \*\*Person:\*\*[ \t]*(\S.*)$/m)?.[1].trim()
+    return n && n !== 'Friend' && !/[<>]/.test(n) ? clipUtf16(n, 40) : undefined
+  } catch {
+    return undefined
+  }
+}
+
 /** A linked WhatsApp account in his config.json. Unreadable → none. */
 function whatsappLinked(home: string): boolean {
   try {
@@ -262,6 +273,7 @@ export type FirstTalkDeps = {
   probeSlowMs?: number
   repeatAfterMs?: number
   retryBaseMs?: number
+  pictureLimitMs?: number
 }
 
 const PROBE_FAST_FOR_MS = 10 * 60_000
@@ -296,6 +308,7 @@ export function createFirstTalk(d: FirstTalkDeps) {
   let repeatTimer: ReturnType<typeof setTimeout> | undefined
   let retryTimer: ReturnType<typeof setTimeout> | undefined
   let wakeProbe: (() => void) | undefined
+  const pressedOn = new Map<number, string>() // message id → the button marked on it, this process only (joinPicture)
 
   // Everything that reads or moves the script runs one at a time, in order.
   let chain: Promise<unknown> = Promise.resolve()
@@ -404,26 +417,23 @@ export function createFirstTalk(d: FirstTalkDeps) {
     }
   }
 
-  async function sendOne(owner: string, s: TalkScreen, text: string, withButtons: boolean, picture?: string): Promise<number> {
+  type Entities = { type: 'bold'; offset: number; length: number }[]
+
+  function bodyOf(s: TalkScreen, text: string): { body: string; entities?: Entities } {
     let body = withName(text)
-    let entities: { type: 'bold'; offset: number; length: number }[] | undefined
+    let entities: Entities | undefined
     if (s.progress) {
       const { filled, empty, of, label } = data.progress
       const bar = `${filled.repeat(s.progress)}${empty.repeat(of - s.progress)} `
       entities = [{ type: 'bold', offset: bar.length, length: label[lang()].length }]
       body = `${bar}${label[lang()]}\n${body}`
     }
+    return { body, entities }
+  }
+
+  async function sendOne(owner: string, s: TalkScreen, text: string, withButtons: boolean): Promise<number> {
+    const { body, entities } = bodyOf(s, text)
     const markup = !withButtons ? {} : { reply_markup: s.keyboard ? underTheField(s) : inline(state.step) }
-    if (picture) {
-      try {
-        const m = await send(() => d.api.sendPhoto(owner, new InputFile(picture), { caption: body, ...markup }))
-        return m.message_id
-      } catch (err) {
-        // Not allowed to write yet → the probe goes on. A refused picture must not cost him the greeting.
-        if (!(err instanceof GrammyError) || notAllowedYet(err)) throw err
-        line(state.step, 'picture-refused', undefined, err)
-      }
-    }
     const m = await send(() => d.api.sendMessage(owner, body, { ...markup, ...(entities ? { entities } : {}) }))
     return m.message_id
   }
@@ -434,6 +444,40 @@ export function createFirstTalk(d: FirstTalkDeps) {
     if (existsSync(p)) return p
     line(state.step, 'picture-missing')
     return undefined
+  }
+
+  /** The bot's commands belong to its info, whose version grows with each change: the phone reloads the bot at the next
+   * message or edit and only then redraws the avatar in an open chat. One command set and deleted, nothing stays. */
+  async function nudgeAvatar(step: string): Promise<void> {
+    const t0 = now()
+    let failed: unknown
+    const limit = () => AbortSignal.timeout(5000) as never
+    await d.api.setMyCommands([{ command: 'start', description: 'Sam' }], {}, limit()).catch(err => { failed = err })
+    await d.api.deleteMyCommands({}, limit()).catch(err => { failed ??= err }) // after a failed set too: it may have landed
+    line(step, 'avatar-nudge', now() - t0, failed)
+  }
+
+  /** The picture goes into a message already sent as text: same words, same buttons. Beside the talk, never awaited by it;
+   * a failure leaves the text. */
+  async function joinPicture(owner: string, step: string, id: number, picture: string, text: string, withButtons: boolean): Promise<void> {
+    const s = data.screens[step]
+    const { body, entities } = bodyOf(s, text)
+    const t0 = now()
+    const mark0 = pressedOn.get(id)
+    let failed: unknown
+    try {
+      await d.api.editMessageMedia(
+        owner, id,
+        { type: 'photo', media: new InputFile(picture), caption: body, ...(entities ? { caption_entities: entities } : {}) },
+        withButtons ? { reply_markup: inline(step, mark0) } : {},
+        AbortSignal.timeout(d.pictureLimitMs ?? 30_000) as never,
+      )
+    } catch (err) {
+      failed = err
+    }
+    line(step, 'picture', now() - t0, failed)
+    // Pressed while the picture was on its way: it carried the buttons without that mark.
+    if (pressedOn.get(id) !== mark0) await mark(id, step, pressedOn.get(id))
   }
 
   // ── moving ──
@@ -480,12 +524,21 @@ export function createFirstTalk(d: FirstTalkDeps) {
         while (state.part < s.messages.length) {
           const last = state.part === s.messages.length - 1
           const t0 = now()
-          const id = await sendOne(owner, s, s.messages[state.part][lang()], last && s.rows != null, state.part === 0 ? pictureOf(s) : undefined)
+          const text = s.messages[state.part][lang()]
+          const id = await sendOne(owner, s, text, last && s.rows != null)
           ;(state.messages[state.step] ??= []).push(id)
           state.part += 1
           if (last && s.rows) state.open = true
           line(state.step, 'sent', now() - t0)
           save()
+          if (state.part === 1) {
+            const step = state.step
+            const picture = pictureOf(s)
+            void (async () => {
+              if (step === data.order[0]) await nudgeAvatar(step)
+              if (picture) await joinPicture(owner, step, id, picture, text, last && s.rows != null && !s.keyboard)
+            })().catch(err => line(step, 'picture', undefined, err))
+          }
         }
         if (state.open) return
         next()
@@ -600,8 +653,11 @@ export function createFirstTalk(d: FirstTalkDeps) {
 
   function mark(messageId: number | undefined, step: string, pressed?: string): Promise<unknown> {
     if (messageId == null) return Promise.resolve()
+    if (pressed) pressedOn.set(messageId, pressed)
     return d.api.editMessageReplyMarkup(d.ownerId()!, messageId, { reply_markup: inline(step, pressed) })
-      .catch(err => line(step, 'mark-failed', undefined, err))
+      .catch(err => {
+        if (!(err instanceof GrammyError && /message is not modified/i.test(err.description))) line(step, 'mark-failed', undefined, err)
+      })
   }
 
   /** One button of the open question, pressed or said in its own words. */
@@ -650,7 +706,7 @@ export function createFirstTalk(d: FirstTalkDeps) {
     }
     const owner = d.ownerId()
     if (!owner) return false
-    if (!telegramName) await learnName(owner)
+    await learnName(owner)
     try {
       await run()
       return true
@@ -659,7 +715,10 @@ export function createFirstTalk(d: FirstTalkDeps) {
     }
   }
 
+  /** The name on the first button: the installer's line; else his message's; else Telegram is asked (1.7 s on 24.12). */
   async function learnName(owner: string): Promise<void> {
+    telegramName = personName(d.home) ?? telegramName
+    if (telegramName) return
     try {
       const c = await d.api.getChat(owner, AbortSignal.timeout(3000) as never)
       telegramName = clipUtf16(c.first_name?.trim(), 40) || undefined
@@ -695,7 +754,7 @@ export function createFirstTalk(d: FirstTalkDeps) {
     /** The script leads (or will lead) this install's first talk. */
     active: (): boolean => on,
     note: (event: string, ms?: number) => line(on ? state.step : '-', event, ms),
-    /** Polling works: greet when allowed, or go on from the saved place. Once per process. */
+    /** There is a token: greet when allowed, or go on from the saved place. Once per process. */
     begin(): void {
       if (!on || started) return
       started = true

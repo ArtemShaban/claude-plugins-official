@@ -6,7 +6,7 @@
 import { afterEach, describe, expect, test } from 'bun:test'
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'fs'
 import { join } from 'path'
-import { DATA_NAME, isNew, logPathOf, nameFrom, statePathOf, waitForToken } from './first-talk'
+import { DATA_NAME, isNew, logPathOf, nameFrom, personName, statePathOf, waitForToken } from './first-talk'
 import { OWNER, fakeInstall, fakeTelegram, refusal, runTalk, until, type Made } from './first-talk.fake'
 
 const t = (s: string) => ({ en: s, ru: `ру ${s}`, id: `id ${s}` })
@@ -58,6 +58,8 @@ async function greeted(o: Parameters<typeof setup>[0] = {}) {
 }
 const texts = (tg: ReturnType<typeof fakeTelegram>) => tg.seen.filter(m => !m.removesField).map(m => m.text)
 const labels = (m: { rows?: { text: string }[][] }) => m.rows!.map(r => r.map(b => b.text))
+const logLines = (w: { at: { home: string } }) => readFileSync(logPathOf(w.at.home), 'utf8').trim().split('\n')
+const events = (w: { at: { home: string } }) => logLines(w).map(l => l.match(/event=(\S+)/)![1])
 const archiveLine = (at: { data: string }, row: Record<string, unknown>) => {
   const dir = join(at.data, 'state', 'tg-archive', OWNER)
   mkdirSync(dir, { recursive: true })
@@ -139,7 +141,7 @@ describe('who gets it (AC6)', () => {
 })
 
 describe('the greeting (AC2, AC3)', () => {
-  test('comes by itself when Telegram first allows it, with picture and one row of buttons', async () => {
+  test('comes by itself when Telegram first allows it, one row of buttons, the picture joins it', async () => {
     const w = setup()
     w.tg.allowed = false
     w.talk.begin()
@@ -149,6 +151,9 @@ describe('the greeting (AC2, AC3)', () => {
     const t0 = Date.now()
     await until(() => w.tg.seen.length > 0)
     expect(Date.now() - t0).toBeLessThan(500)
+    expect(labels(w.tg.seen[0])).toEqual([['Maya', 'Another', 'Skip']])
+    await until(() => w.tg.seen[0].picture != null)
+    expect(w.tg.seen).toHaveLength(1)
     expect(w.tg.seen[0]).toMatchObject({ text: 'Hi. Name?', picture: 'p.png' })
     expect(labels(w.tg.seen[0])).toEqual([['Maya', 'Another', 'Skip']])
   })
@@ -166,20 +171,32 @@ describe('the greeting (AC2, AC3)', () => {
   })
   test('the call passes but the greeting is refused → the probe goes on until it lands', async () => {
     const w = setup()
-    w.tg.failPhotos = [refusal(403, 'Forbidden: bot was blocked by the user'), refusal(403, 'Forbidden: bot was blocked by the user')]
+    w.tg.failSends = [refusal(403, 'Forbidden: bot was blocked by the user'), refusal(403, 'Forbidden: bot was blocked by the user')]
     w.talk.begin()
     await until(() => w.tg.seen.length > 0)
     expect(texts(w.tg)).toEqual(['Hi. Name?'])
   })
   test('no picture file, or a refused picture → the same words and buttons without it', async () => {
-    const w = await greeted({ lang: 'ru' })
-    expect(w.tg.seen[0].picture).toBeUndefined()
-    expect(w.tg.seen[0].text).toBe('ру Hi. Name?')
-    const w2 = setup()
-    w2.tg.failPhotos = [refusal(400, 'Bad Request: PHOTO_INVALID_DIMENSIONS')]
-    w2.talk.begin()
-    await until(() => w2.tg.seen.length > 0)
-    expect(labels(w2.tg.seen[0])).toEqual([['Maya', 'Another', 'Skip']])
+    const missing = await greeted({ lang: 'ru' })
+    await until(() => events(missing).includes('avatar-nudge'))
+    expect(missing.tg.seen[0].text).toBe('ру Hi. Name?')
+    expect(events(missing).filter(e => e.startsWith('picture'))).toEqual(['picture-missing'])
+    const refused = setup()
+    refused.tg.failPhotos = [refusal(400, 'Bad Request: PHOTO_INVALID_DIMENSIONS')]
+    const hanging = setup({ over: { pictureLimitMs: 150 } })
+    hanging.tg.slow.editMessageMedia = Infinity
+    for (const w of [refused, hanging]) {
+      w.talk.begin()
+      await until(() => w.tg.calls.includes('editMessageMedia'))
+      await w.press('tg')
+      expect(w.last().text).toContain('Where?') // the talk went on
+      await until(() => events(w).includes('picture'))
+    }
+    for (const w of [missing, refused, hanging]) expect(w.tg.seen[0].picture).toBeUndefined()
+    for (const w of [refused, hanging]) {
+      expect(labels(w.tg.seen[0])).toEqual([['✅ Maya', 'Another', 'Skip']])
+      expect(logLines(w).filter(l => l.includes('event=picture'))).toEqual([expect.stringMatching(/event=picture ms=\d+ err=(?!-)\S+/)])
+    }
   })
   test('no name in Telegram → no name button', async () => {
     const w = await greeted({ name: '' })
@@ -192,6 +209,103 @@ describe('the greeting (AC2, AC3)', () => {
     w.tg.allowed = true
     expect(await w.say('найди мне стоматолога на завтра')).toEqual({ meta: { first_talk_step: 'S1' } })
     expect(texts(w.tg)).toEqual(['Hi. Name?'])
+  })
+})
+
+// Spec sam-data dev/analysis/2026-12-24-onboarding-walk-fixes-spec.md §3, P.
+describe('a fast greeting with his face', () => {
+  const law = (person: string) => (at: { data: string }) => writeFileSync(join(at.data, 'laws.md'), `# Personal laws\n\n- **Person:** ${person}\n- **Your name:** Sam.\n`)
+
+  test('AC-P2: the name comes from laws.md, Telegram is not asked, his /start does not change it', async () => {
+    const w = await greeted({ before: law('Mary Ann') })
+    expect(labels(w.tg.seen[0])[0][0]).toBe('Mary Ann')
+    expect(w.tg.calls).not.toContain('getChat')
+    const first = setup({ before: law('Mary Ann') })
+    await first.say('/start')
+    expect(labels(first.tg.seen[0])[0][0]).toBe('Mary Ann')
+    expect(readFileSync(logPathOf(w.at.home), 'utf8')).not.toContain('Mary')
+  })
+  test.each([
+    ['missing file', () => {}],
+    ['no line', (at: any) => writeFileSync(join(at.data, 'laws.md'), '# Personal laws\n')],
+    ['empty line', law('')],
+    ['a folder in its place', (at: any) => mkdirSync(join(at.data, 'laws.md'))],
+    ['Friend', law('Friend')],
+    ['the template', law("<person's name>")],
+  ])('AC-P2: %s → Telegram is asked as before', async (_n, before) => {
+    const w = await greeted({ before })
+    expect(personName(w.at.home)).toBeUndefined()
+    expect(w.tg.calls.filter(c => c === 'getChat')).toHaveLength(1)
+    expect(labels(w.tg.seen[0])[0][0]).toBe('Maya')
+  })
+
+  test.each([[400, 'Bad Request: chat not found'], [403, "Forbidden: bot can't initiate conversation with a user"]])('AC-P3: refused with %s, then allowed → greeted, no line per refusal', async (code, why) => {
+    const w = setup({ over: { probeEveryMs: undefined } }) // the real pause
+    w.tg.allowed = false
+    w.tg.refuse = () => refusal(code, why)
+    w.talk.begin()
+    await until(() => w.tg.calls.filter(c => c === 'sendChatAction').length >= 2)
+    w.tg.allowed = true
+    const t0 = Date.now()
+    await until(() => w.tg.seen.length > 0)
+    expect(Date.now() - t0).toBeLessThan(1500)
+    await until(() => events(w).includes('picture'))
+    expect(events(w)).toEqual(['probe-start', 'allowed', 'sent', 'avatar-nudge', 'picture'])
+  })
+
+  test.each(['en', 'ru', 'id'])('AC-P4, AC-P6 (%s): text first; commands set and deleted once; then one edit, same words and buttons', async lang => {
+    const w = setup({ lang, data: { ...DATA, screens: { ...DATA.screens, S1: { ...DATA.screens.S1, picture: { en: 'assets/p.png', ru: 'assets/p.png', id: 'assets/p.png' } } } } })
+    w.tg.slow.editMessageMedia = 100
+    w.talk.begin()
+    await until(() => w.tg.seen.length > 0)
+    const before = structuredClone(w.tg.seen[0])
+    expect(before.picture).toBeUndefined()
+    await until(() => w.tg.seen[0].picture != null)
+    expect(w.tg.seen).toEqual([{ ...before, picture: 'p.png' }])
+    expect(w.tg.calls.filter(c => /Commands|Media/.test(c))).toEqual(['setMyCommands', 'deleteMyCommands', 'editMessageMedia'])
+    expect(w.tg.commands).toBeUndefined()
+    await until(() => events(w).includes('picture'))
+    expect(logLines(w).filter(l => /event=(avatar-nudge|picture) ms=\d+ err=-$/.test(l))).toHaveLength(2)
+  })
+  test.each(['set', 'delete'] as const)('AC-P6: %s of the command refused → one line, the picture and the talk go on', async which => {
+    const w = setup()
+    w.tg.failCommands[which] = refusal(400, 'Bad Request')
+    w.talk.begin()
+    await until(() => w.tg.seen[0]?.picture != null)
+    expect(w.tg.calls.filter(c => /Commands/.test(c))).toEqual(['setMyCommands', 'deleteMyCommands'])
+    expect(logLines(w).filter(l => l.includes('event=avatar-nudge'))).toEqual([expect.stringMatching(/err=(?!-)\S+/)])
+    await w.press('tg')
+    expect(w.last().text).toContain('Where?')
+  })
+
+  test.each([
+    ['the name button', (w: any) => w.press('tg'), 'Nice, Maya!', [['✅ Maya', 'Another', 'Skip']]],
+    ['«another name»', async (w: any) => { await w.press('other'); await w.say('Bob') }, 'Nice, Bob!', [['Maya', '✅ Another', 'Skip']]],
+    ['«skip»', (w: any) => w.press('skip'), 'Nice!', [['Maya', 'Another', '✅ Skip']]],
+    ['a typed name', (w: any) => w.say('Bob'), 'Nice, Bob!', [['Maya', 'Another', 'Skip']]],
+  ])('AC-P5: %s while the picture is on its way → answered at once, in the end the picture and the mark', async (_n, act, hello, buttons) => {
+    const w = setup()
+    w.tg.slow.editMessageMedia = 300
+    w.talk.begin()
+    await until(() => w.tg.calls.includes('editMessageMedia'))
+    await act(w)
+    expect(texts(w.tg)[1]).toBe(hello)
+    expect(w.last().text).toContain('Where?')
+    expect(w.tg.seen[0].picture).toBeUndefined() // the answer did not wait
+    await until(() => w.tg.seen[0].picture != null)
+    await new Promise(r => setTimeout(r, 20))
+    expect(labels(w.tg.seen[0])).toEqual(buttons)
+    expect(w.tg.seen[0].text).toBe('Hi. Name?')
+  })
+  test('AC-P7: a restart in the middle makes none of the new calls', async () => {
+    const w = await greeted()
+    await until(() => w.tg.seen[0].picture != null)
+    await w.press('tg')
+    const tg = fakeTelegram()
+    const again = runTalk(w.at, tg)
+    again.talk.begin()
+    await again.say('Skip')
+    expect(tg.calls.filter(c => /Commands|Media/.test(c))).toEqual([])
   })
 })
 

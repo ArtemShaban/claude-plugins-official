@@ -153,14 +153,21 @@ for an answer the script understands; it gets one hand-over at the end.
 - **Without a token** such an install does not exit: the MCP side answers, `bot.pid` is written, the token file is re-read
   four times a second and polling starts when the token is there. Any other install without a token exits as before.
 - **Greeting:** the bot tries a harmless call (`sendChatAction`) every second (after 10 min every 10 s, up to 24 h) and
-  greets when Telegram first lets it write. `/start` is never an answer and never makes a second greeting.
+  greets when Telegram first lets it write. `/start` is never an answer and never makes a second greeting. After a wait
+  for the token this starts at once, beside `getMe` and polling: Telegram answers the first calls of a new token only
+  after seconds. The name on the first button is the line `- **Person:** …` of sam-data `laws.md`; no line or a
+  placeholder → `getChat`.
+- **His face:** the greeting goes out as text with buttons, then the picture is put into the same message
+  (`editMessageMedia`), beside the talk; it fails → the text stays. Before it one bot command is set and deleted
+  (`setMyCommands`, `deleteMyCommands`): the change makes a phone with the chat open reload the bot and redraw its avatar.
 - **To the session:** `first_talk_step="<screen>"` on a message the script could not take (a question, a task, a photo, a
   long text) — after the agent's `reply` the open question is asked once more; `first_talk="done"` — the hand-over: an event
   (`event="first_talk"`), or, when he named his own task, the attributes `first_talk_answers` and `first_talk_state` on
   that very message.
 - **State:** sam-data `state/onboarding/first-talk.json` (step, keys, message ids; no texts). To play it again on a test
   install: write `{"version":1,"step":"S1"}` there and reconnect the plugin. To switch it off everywhere: remove the data file.
-- **Log:** `~/.local/state/sam/first-talk.log` — time, step, event, ms, error class.
+- **Log:** `~/.local/state/sam/first-talk.log` — time, step, event, ms, error class. The greeting: `probe-start`, `allowed`, `sent`,
+  `avatar-nudge`, `picture`.
 - **See all screens in seconds, no bot:** `bun first-talk.replay.ts <core>/.claude/skills/user-onboarding [en|ru|id] [--json]`.
 - **Tests on the real texts:** `FIRST_TALK_SKILL=<core>/.claude/skills/user-onboarding bun test first-talk` (skipped without it).
 

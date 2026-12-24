@@ -7,7 +7,7 @@ import { mkdirSync, mkdtempSync, readFileSync, symlinkSync, writeFileSync } from
 import { tmpdir } from 'os'
 import { join } from 'path'
 import { GrammyError, type Api } from 'grammy'
-import { createFirstTalk, statePathOf, type TalkMessage, type TalkState } from './first-talk'
+import { createFirstTalk, statePathOf, type TalkData, type TalkMessage, type TalkState } from './first-talk'
 
 export const OWNER = '111111111'
 
@@ -24,11 +24,23 @@ export function fakeTelegram(firstName: string | undefined = 'Maya') {
     seen,
     calls,
     allowed: true,
+    /** What Telegram says to the probe while the bot may not write. */
+    refuse: () => refusal(400, 'Bad Request: chat not found'),
+    /** Slow Telegram: ms before a call lands; Infinity = it hangs until the caller gives up. */
+    slow: {} as Record<string, number>,
+    /** The bot's command list; undefined = none. */
+    commands: undefined as unknown,
+    failCommands: { set: undefined as unknown, delete: undefined as unknown },
     /** Errors to throw, one per send, before the sends succeed again. */
     failSends: [] as unknown[],
     failPhotos: [] as unknown[],
     nextId: 100,
     api: undefined as unknown as Api,
+  }
+  const lands = async (method: string, signal?: AbortSignal) => {
+    const ms = f.slow[method]
+    if (ms === Infinity) await new Promise((_, no) => signal?.addEventListener('abort', () => no(signal.reason)))
+    else if (ms) await new Promise(r => setTimeout(r, ms))
   }
   const put = (text: string, o: any, picture?: string) => {
     if (!f.allowed) throw refusal(403, "Forbidden: bot can't initiate conversation with a user")
@@ -50,18 +62,42 @@ export function fakeTelegram(firstName: string | undefined = 'Maya') {
   f.api = {
     sendChatAction: async () => {
       calls.push('sendChatAction')
-      if (!f.allowed) throw refusal(400, 'Bad Request: chat not found')
+      if (!f.allowed) throw f.refuse()
       return true
     },
     getChat: async () => {
       calls.push('getChat')
       return { id: Number(OWNER), type: 'private', first_name: firstName }
     },
-    sendMessage: async (_c: string, text: string, o: any) => put(text, o),
-    sendPhoto: async (_c: string, file: any, o: any) => {
+    sendMessage: async (_c: string, text: string, o: any) => {
+      await lands('sendMessage')
+      return put(text, o)
+    },
+    // The message becomes what this call says, buttons included, at the moment it lands.
+    editMessageMedia: async (_c: string, id: number, media: any, o: any, signal?: AbortSignal) => {
+      calls.push('editMessageMedia')
+      await lands('editMessageMedia', signal)
       const err = f.failPhotos.shift()
       if (err) throw err
-      return put(o.caption, o, String(file.filename ?? 'picture'))
+      const m = seen.find(x => x.id === id)!
+      m.text = media.caption
+      m.picture = String(media.media.filename ?? 'picture')
+      const rows = o?.reply_markup?.inline_keyboard
+      if (rows) m.rows = rows.map((r: any[]) => r.map(b => ({ text: b.text, data: b.callback_data })))
+      else delete m.rows
+      return true
+    },
+    setMyCommands: async (list: unknown) => {
+      calls.push('setMyCommands')
+      if (f.failCommands.set) throw f.failCommands.set
+      f.commands = list
+      return true
+    },
+    deleteMyCommands: async () => {
+      calls.push('deleteMyCommands')
+      if (f.failCommands.delete) throw f.failCommands.delete
+      f.commands = undefined
+      return true
     },
     deleteMessage: async (_c: string, id: number) => {
       const m = seen.find(x => x.id === id)
@@ -160,5 +196,28 @@ export async function until(ok: () => boolean, ms = 3000): Promise<void> {
   while (!ok()) {
     if (Date.now() > end) throw new Error('waited too long')
     await new Promise(r => setTimeout(r, 5))
+  }
+}
+
+/** The next question after `step` in the file's own order, for one who answered it (S4 not skipped, no WhatsApp task). */
+export function nextQuestion(data: TalkData, step: string): string {
+  return data.order.slice(data.order.indexOf(step) + 1).find(id => {
+    const s = data.screens[id]
+    return s.rows && (!s.when || s.when.not !== undefined)
+  }) ?? 'done'
+}
+
+/** Answers question after question, whatever the order in the file, until `stop` is open or the script is over. */
+export async function answerUntil(w: ReturnType<typeof runTalk>, answers: Record<string, string[]>, stop = 'done', before?: () => void): Promise<void> {
+  while (w.state().step !== stop && w.state().step !== 'done') {
+    const step = w.state().step
+    if (!answers[step]) throw new Error(`no answer for ${step}`)
+    for (const a of answers[step]) {
+      before?.()
+      if (a === 'location') await w.say('(location: -8.5, 115.2)', { kind: 'location' })
+      else if (a.startsWith('say:')) await w.say(a.slice(4))
+      else await w.press(a, { step })
+    }
+    if (w.state().step === step) throw new Error(`${step} did not move on`)
   }
 }

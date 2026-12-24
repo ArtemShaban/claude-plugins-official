@@ -8,7 +8,7 @@
  */
 import { existsSync, readFileSync, readdirSync, rmSync } from 'fs'
 import { join } from 'path'
-import { fakeInstall, fakeTelegram, runTalk, until, type Seen } from './first-talk.fake'
+import { answerUntil, fakeInstall, fakeTelegram, runTalk, until, type Seen } from './first-talk.fake'
 import { DATA_NAME } from './first-talk'
 
 const [dir, ...rest] = process.argv.slice(2)
@@ -20,7 +20,7 @@ const langs = ['en', 'ru', 'id'].filter(l => !rest.some(a => ['en', 'ru', 'id'].
 const files: Record<string, string | Uint8Array> = { [DATA_NAME]: readFileSync(join(dir, DATA_NAME), 'utf8') }
 for (const n of readdirSync(join(dir, 'assets')).filter(n => n.startsWith('sam-is-here'))) files[join('assets', n)] = readFileSync(join(dir, 'assets', n))
 
-async function walk(lang: string, steps: string[]): Promise<{ screens: Seen[]; handover: string }> {
+async function walk(lang: string, answers: Record<string, string[]>): Promise<{ screens: Seen[]; handover: string }> {
   const at = fakeInstall(files, lang)
   try {
     const tg = fakeTelegram()
@@ -28,15 +28,11 @@ async function walk(lang: string, steps: string[]): Promise<{ screens: Seen[]; h
     if (!w.talk.active()) throw new Error(`the script is off: ${w.errors.join('')}`)
     w.talk.begin()
     await until(() => w.last()?.rows != null)
+    await until(() => tg.seen[0].picture != null) // it joins the greeting a moment later
     // Each screen is copied before the answer marks it.
     const copy: Seen[] = []
     const take = () => { for (const m of tg.seen.slice(copy.length)) copy.push(structuredClone(m)) }
-    for (const s of steps) {
-      take()
-      if (s === 'location') await w.say('(location: -8.5, 115.2)', { kind: 'location' })
-      else if (s.startsWith('say:')) await w.say(s.slice(4))
-      else await w.press(s)
-    }
+    await answerUntil(w, answers, 'done', take)
     take()
     return { screens: copy.filter(m => !m.removesField), handover: w.events[0]?.content.replace(at.home, '~') ?? '(none)' }
   } finally {
@@ -47,8 +43,8 @@ async function walk(lang: string, steps: string[]): Promise<{ screens: Seen[]; h
 const skipWord: Record<string, string> = { en: 'Skip', ru: 'Пропустить', id: 'Lewati' }
 const out: Record<string, unknown> = {}
 for (const lang of langs) {
-  const full = await walk(lang, ['tg', 'location', 'trip', 'week', 'home', 'work', 'next', 'cleaner', 'connect'])
-  const skipped = await walk(lang, ['skip', `say:${skipWord[lang]}`, 'next', 'skip'])
+  const full = await walk(lang, { S1: ['tg'], S4: ['location'], S4a: ['trip'], S4b: ['week'], S5: ['home', 'work', 'next'], S6: ['cleaner'], S6a: ['connect'] })
+  const skipped = await walk(lang, { S1: ['skip'], S4: [`say:${skipWord[lang]}`], S5: ['next'], S6: ['skip'] })
   out[lang] = { full, skipped }
   if (rest.includes('--json')) continue
   for (const [title, w] of [['every question', full], ['everything skipped', skipped]] as const) {

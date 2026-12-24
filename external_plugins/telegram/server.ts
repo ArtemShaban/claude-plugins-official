@@ -2998,6 +2998,7 @@ if (!botToken) {
     return t && /^\d+:\S+$/.test(t) ? t : undefined
   })
   firstTalk.note('token-wait-end', Date.now() - t0)
+  firstTalk.begin() // beside the start-up below: Telegram answers the first calls of a new token only after seconds
   pollLiveness.begin()
 }
 void runStartupLoop({
