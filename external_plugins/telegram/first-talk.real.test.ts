@@ -29,7 +29,7 @@ async function at(step: string, lang = 'ru') {
   await until(() => tg.seen.some(m => m.rows != null))
   await answerUntil(w, { S1: ['tg'], S4: ['location'], S4a: [step === 'S4b' ? 'trip' : 'live'], S5: ['next'], S6: ['cleaner'] }, step)
   expect(w.state()).toMatchObject({ step, open: true })
-  const question = (id: string) => (data.screens[id].again ?? data.screens[id].messages.at(-1)!)[lang as 'ru']
+  const question = (id: string) => (data.screens[id].again ?? data.screens[id].messages.at(-1)!)[lang as 'ru'].replace(/\[name\]/i, 'Maya')
   const asked = (id: string) => tg.seen.filter(m => m.text.endsWith(question(id))).length
   const sent = (text: string) => tg.seen.some(m => m.text === text)
   return { ...w, tg, asked, sent, next: nextQuestion(data, step) }
