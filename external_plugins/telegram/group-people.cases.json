@@ -1,0 +1,226 @@
+{
+ "about": "The wake half of the shared case table (Sam App groups). Keep equal to the core and host copies.",
+ "ids": {
+  "owner": "111222333",
+  "coowner": "222333444",
+  "person": "333444555",
+  "other": "777000111",
+  "bot": "888000222",
+  "anon_admin": "1087968824"
+ },
+ "entries": {
+  "owner_called": {
+   "team": true,
+   "requireMention": true,
+   "allowFrom": [
+    "none"
+   ]
+  },
+  "owner_every": {
+   "team": true,
+   "requireMention": false,
+   "allowFrom": [
+    "none"
+   ]
+  },
+  "people_called": {
+   "team": true,
+   "requireMention": true,
+   "allowFrom": [
+    "none"
+   ],
+   "people": [
+    "333444555"
+   ]
+  },
+  "people_every": {
+   "team": true,
+   "requireMention": false,
+   "allowFrom": [
+    "none"
+   ],
+   "people": [
+    "333444555"
+   ]
+  },
+  "all_called": {
+   "team": true,
+   "requireMention": true,
+   "allowFrom": [
+    "none"
+   ],
+   "people": "all"
+  },
+  "all_every": {
+   "team": true,
+   "requireMention": false,
+   "allowFrom": [
+    "none"
+   ],
+   "people": "all"
+  },
+  "read_only": {
+   "team": true,
+   "requireMention": true,
+   "allowFrom": [
+    "none"
+   ],
+   "postPolicy": "gated"
+  },
+  "malformed_people": {
+   "team": true,
+   "requireMention": true,
+   "allowFrom": [
+    "none"
+   ],
+   "people": [
+    "333444555",
+    "@masha"
+   ]
+  },
+  "old_everyone": {
+   "requireMention": false,
+   "allowFrom": []
+  },
+  "old_list": {
+   "requireMention": true,
+   "allowFrom": [
+    "111222333",
+    "333444555"
+   ]
+  },
+  "support_ours": {
+   "requireMention": true,
+   "allowFrom": [
+    "none"
+   ]
+  },
+  "alerts_ours": {
+   "requireMention": true,
+   "allowFrom": [],
+   "wakeOnMention": false,
+   "contextBuffer": true
+  },
+  "hand_set": {
+   "requireMention": true,
+   "allowFrom": [],
+   "asyncThreads": [
+    "5"
+   ]
+  }
+ },
+ "wakes": [
+  {
+   "id": "W01",
+   "entry": "owner_called",
+   "from": "owner",
+   "message": "at",
+   "wake": "team"
+  },
+  {
+   "id": "W02",
+   "entry": "owner_called",
+   "from": "person",
+   "message": "at",
+   "wake": null
+  },
+  {
+   "id": "W03",
+   "entry": "owner_called",
+   "from": "owner",
+   "message": "plain",
+   "wake": null
+  },
+  {
+   "id": "W04",
+   "entry": "owner_every",
+   "from": "owner",
+   "message": "plain",
+   "wake": "team"
+  },
+  {
+   "id": "W05",
+   "entry": "people_called",
+   "from": "person",
+   "message": "at",
+   "wake": "member"
+  },
+  {
+   "id": "W06",
+   "entry": "people_called",
+   "from": "person",
+   "message": "reply",
+   "wake": null
+  },
+  {
+   "id": "W07",
+   "entry": "people_called",
+   "from": "other",
+   "message": "at",
+   "wake": null
+  },
+  {
+   "id": "W08",
+   "entry": "people_called",
+   "from": "coowner",
+   "message": "at",
+   "wake": "team"
+  },
+  {
+   "id": "W09",
+   "entry": "people_every",
+   "from": "person",
+   "message": "plain",
+   "wake": "member"
+  },
+  {
+   "id": "W10",
+   "entry": "all_called",
+   "from": "other",
+   "message": "at",
+   "wake": "member"
+  },
+  {
+   "id": "W11",
+   "entry": "all_called",
+   "from": "anon_admin",
+   "message": "at",
+   "wake": null
+  },
+  {
+   "id": "W12",
+   "entry": "all_every",
+   "from": "bot",
+   "message": "plain",
+   "wake": null
+  },
+  {
+   "id": "W13",
+   "entry": "all_every",
+   "from": "other",
+   "message": "forwarded_at",
+   "wake": null
+  },
+  {
+   "id": "W14",
+   "entry": "all_every",
+   "from": "other",
+   "message": "inline_at",
+   "wake": null
+  },
+  {
+   "id": "W15",
+   "entry": "malformed_people",
+   "from": "person",
+   "message": "at",
+   "wake": null
+  },
+  {
+   "id": "W16",
+   "entry": "read_only",
+   "from": "owner",
+   "message": "at",
+   "wake": "team"
+  }
+ ]
+}

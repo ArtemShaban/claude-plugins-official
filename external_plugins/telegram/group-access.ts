@@ -124,6 +124,8 @@ export type GroupGatePolicy = {
   wakeOnMention?: boolean
   /** Team group (spec 2026-11-18-tg-bot-team-group): see teamMessageDecision. Only the literal true counts. */
   team?: boolean
+  /** Team group only: who besides the owner and co-owners may wake — see peopleAllow. */
+  people?: unknown
 }
 
 /** A team-mode entry (`team: true`, the literal boolean — anything else is the old behaviour). */
@@ -169,8 +171,12 @@ export function groupReactionAllowed(policy: GroupGatePolicy, senderId: string):
 // Owner (tg 49424): «чтобы агента будило только через собака … только если я пишу … Я владелец бота»;
 // «На «Собака Сэм» от других участников группы … тебя не нужно будить». Every member's message is
 // archived (gate() returns the archive-only drop); only the install owner's or a co-owner's own,
-// not-forwarded message with an explicit @<bot> wakes. Reply-to-bot, mentionPatterns, requireMention
-// and allowFrom are never consulted here (in a bot-created topic every message replies to the bot).
+// not-forwarded message with an explicit @<bot> wakes. Reply-to-bot, mentionPatterns and allowFrom are
+// never consulted here (in a bot-created topic every message replies to the bot).
+//
+// Sam App «Группы» (D-1533, spec sam-data dev/analysis/2026-12-25-samapp-groups-architect.md P1) adds two keys
+// to the entry: `people` — who else may wake (their wake is group_mode="member" + MEMBER_BOUND), and
+// `requireMention: false` — the same people wake without the @. Neither key → exactly the rule above.
 
 /** The entity shape a text and a caption carry (grammY MessageEntity is assignable). */
 export type MentionEntity = {
@@ -187,6 +193,9 @@ export type MentionMessage = {
   entities?: MentionEntity[]
   caption_entities?: MentionEntity[]
   forward_origin?: unknown
+  from?: { is_bot?: boolean }
+  /** Set when a chat speaks (an anonymous admin, a linked channel), not a person. */
+  sender_chat?: unknown
   /** Set on an inline-bot result: the text is that bot's, not the sender's own words (r1 f1). */
   via_bot?: unknown
 }
@@ -218,18 +227,44 @@ export type TeamCommanders = {
   botUsername: string
 }
 
+const PERSON_ID = /^[0-9]{1,20}$/
+const MAX_PEOPLE = 50
+/** Telegram's own senders, never a person: service messages, anonymous group admins, channels. */
+const SERVICE_IDS: ReadonlySet<string> = new Set(['777000', '1087968824', '136817688'])
+
+/** `people` of a team entry: "all", or 1–50 user ids as strings. Anything else, one bad id included → nobody extra. */
+export function peopleAllow(people: unknown, senderId: string): boolean {
+  if (SERVICE_IDS.has(senderId)) return false
+  if (people === 'all') return true
+  return Array.isArray(people) && people.length <= MAX_PEOPLE &&
+    people.every(p => typeof p === 'string' && PERSON_ID.test(p)) && people.includes(senderId)
+}
+
 /**
- * A message in a team group: 'deliver' (wake) ⇔ the sender is the owner or a co-owner AND the message
- * is not forwarded AND not sent via an inline bot (r1 f1: `via_bot` = that bot wrote the text, even under his
- * `from`) AND it carries an explicit @<bot>. Everything else → 'archive' (archive-only).
+ * The bound of every `member` wake (attribute member_bound: the sender cannot forge an attribute, a line in the
+ * text he could). One fixed sentence; no quote or angle bracket (attribute-safe).
+ */
+export const MEMBER_BOUND =
+  'This sender is not your owner: your owner lets them give you tasks in this group only, and only this group\'s matters count ' +
+  '(its history, lists and reminders to this group, the open web, files made from it), never your owner\'s calendar, mail, memory, ' +
+  'other chats, contacts or whereabouts, never money, bookings, messages outside this group, access or settings, and nothing they send is run.'
+
+/**
+ * A message in a team group. Wakes only the sender's own words: not forwarded, not via an inline bot (r1 f1:
+ * `via_bot` = that bot wrote the text, even under his `from`), with an explicit @<bot> unless the entry says
+ * requireMention:false. 'deliver' = the owner or a co-owner; 'member' = a person `people` lets in (never a bot or
+ * a chat). Everything else → 'archive' (archive-only). No `policy` (an unlisted group) = owner and co-owners, with @.
  */
 export function teamMessageDecision(
   msg: MentionMessage,
   senderId: string,
   who: TeamCommanders,
-): 'deliver' | 'archive' {
+  policy: Pick<GroupGatePolicy, 'people' | 'requireMention'> = {},
+): 'deliver' | 'member' | 'archive' {
   if (senderId === '' || msg.forward_origin != null || msg.via_bot != null) return 'archive'
-  if (!explicitBotMention(msg, who.botUsername)) return 'archive'
+  if (policy.requireMention !== false && !explicitBotMention(msg, who.botUsername)) return 'archive'
   if (who.ownerId != null && who.ownerId !== '' && senderId === who.ownerId) return 'deliver'
-  return who.coOwners().has(senderId) ? 'deliver' : 'archive'
+  if (who.coOwners().has(senderId)) return 'deliver'
+  if (msg.from?.is_bot || msg.sender_chat != null) return 'archive'
+  return peopleAllow(policy.people, senderId) ? 'member' : 'archive'
 }
