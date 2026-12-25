@@ -85,7 +85,7 @@ A send whose outcome is unknown (HTTP 5xx, a network error, a timeout: Telegram 
 never sent a second time by the plugin: no plain-text retry, no chunks after a table, no text + voice pair after a voice
 with a caption. `reply` then returns an error that says so, names the ids of the parts already delivered and tells the
 agent to ask the person before sending again; `edit_message` returns the plain error. Any other failure (a refused
-markup: HTTP 400) keeps those fallbacks. The scripted first talk still repeats its own screens. One rule:
+markup: HTTP 400) keeps those fallbacks, except an edit to a table: it has none, the old message stays. The scripted first talk still repeats its own screens. One rule:
 `isUnknownOutcome` in `chat-store.ts`.
 
 The plugin sends no typing indicator on receipt; in this fork "typing…" is driven from outside the plugin.

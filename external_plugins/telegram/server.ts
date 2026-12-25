@@ -1237,7 +1237,7 @@ mcp.setRequestHandler(ListToolsRequestSchema, async () => ({
           format: {
             type: 'string',
             enum: ['auto', 'text', 'markdownv2'],
-            description: "Rendering mode. Default 'auto': common markdown in the text (**bold**, *italic*, `code`, ```blocks```, [links](url), - lists, # headers) is automatically converted to Telegram formatting, with a guaranteed plain-text fallback if anything fails to parse — no manual escaping needed. 'text' forces fully literal plain output (no conversion at all). 'markdownv2' is a legacy mode: Telegram MarkdownV2 formatting where the caller must hand-escape every reserved character themselves.",
+            description: "Rendering mode. Default 'auto': common markdown in the text (**bold**, *italic*, `code`, ```blocks```, [links](url), - lists, # headers) is automatically converted to Telegram formatting, with a guaranteed plain-text fallback if anything fails to parse — no manual escaping needed. A text with a markdown table shows as a native table; if Telegram refuses that edit, the message stays unchanged and you get an error: send a new reply instead. 'text' forces fully literal plain output (no conversion at all). 'markdownv2' is a legacy mode: Telegram MarkdownV2 formatting where the caller must hand-escape every reserved character themselves.",
           },
         },
         required: ['chat_id', 'message_id', 'text'],
@@ -1667,11 +1667,20 @@ mcp.setRequestHandler(CallToolRequestSchema, async req => {
         const editChatId = args.chat_id as string
         const editMessageId = Number(args.message_id)
         // tg-edit-buttons: the message's current inline keyboard rides on EVERY editMessageText call below (the
-        // formatted attempt, its plain fallback, text / markdownv2); none remembered → the call is as before.
+        // rich table, the formatted attempt, its plain fallback, text / markdownv2); none remembered → the call is as
+        // before.
         const keptKeyboard = keyboardMemory.get(editChatId, editMessageId)
         const markup = keptKeyboard ? { reply_markup: { inline_keyboard: keptKeyboard } } : {}
-        const edited =
-          editFormat === 'auto'
+        // Tables (spec sam-data dev/specs/2026-12-25-tg-edit-table-spec.md; owner tg 63666): the same rich message
+        // `reply` sends, in one call with no fallback: a refused edit leaves the old message as it was, while the text
+        // path would show the raw table.
+        const editRich = editFormat === 'auto' && hasMarkdownTable(args.text as string)
+          ? { html: markdownToTelegramHtml(args.text as string, { rich: true }) }
+          : undefined
+        if (editRich) rememberRichOriginal(editRich, args.text as string)
+        const edited = editRich
+          ? await bot.api.editMessageText(editChatId, editMessageId, editRich, markup)
+          : editFormat === 'auto'
             ? await sendWithAutoFormat(
                 (text, parseMode) =>
                   bot.api.editMessageText(
