@@ -67,9 +67,10 @@ import { createSecretary, directResultText, loadSecretaryState, previewResultTex
 import { isWatched as isTopicWatched, topicWatch, wakeLine as topicWakeLine } from './topic-watch'
 import { catchUp, createKeeper, createOutStore, isOwnDeliveredMedia, isUnknownOutcome, rememberPhotoSource, rememberRichOriginal, type Download } from './chat-store'
 import { clipUtf16, safeName } from './text-clip'
-import { CO_OWNERS_FILE, SUFFIX_BUTTONS_NOT_HERE, SUFFIX_BUTTONS_OFF, SUFFIX_BUTTONS_ON, SUFFIX_DONE_NOT_HERE, SUFFIX_DONE_OFF, SUFFIX_DONE_ON, SUFFIX_NOT_HERE, SUFFIX_OFF, SUFFIX_ON, buttonsCanCount, choicesKeyboard, createButtonsLog, doneKeyboard, handleYesNoPress, readCoOwners, settingOn, wantsButtons, wantsDoneButton, wantsYesNo, yesNoButtonsOn, yesNoKeyboard } from './yes-no'
+import { CO_OWNERS_FILE, SUFFIX_BUTTONS_NOT_HERE, SUFFIX_BUTTONS_OFF, SUFFIX_BUTTONS_ON, SUFFIX_DONE_NOT_HERE, SUFFIX_DONE_OFF, SUFFIX_DONE_ON, SUFFIX_NOT_HERE, SUFFIX_OFF, SUFFIX_ON, buttonsCanCount, choicesKeyboard, createButtonsLog, doneKeyboard, handleYesNoPress, readCoOwners, settingOn, suffixDoneAuto, wantsButtons, wantsDoneButton, wantsYesNo, yesNoButtonsOn, yesNoKeyboard } from './yes-no'
 import { QUEUE_KEYBOARD_SWITCH, queueKeyboardFor } from './queue-keyboard'
-import { uiLangOf } from './ui-lang'
+import { captions, uiLangOf } from './ui-lang'
+import { asksHandStep } from './hand-step'
 import {
   buildChecklist,
   applyToggle,
@@ -1328,6 +1329,15 @@ mcp.setRequestHandler(CallToolRequestSchema, async req => {
         const choices = wantsButtons({ buttons: args.buttons, yes_no: args.yes_no, done_button: args.done_button, checklist: args.checklist, files, voice: args.voice, as_owner_to: args.as_owner_to })
         const choicesHere = choices != null && buttonsCountIn(chat_id)
         const choicesOn = choicesHere && yesNoButtonsOn(homedir(), undefined, { warn: safeStderr })
+        // No button asked for, but the text hands the person a step for their own hands → the plugin puts «Готово» itself
+        // (hand-step.ts; spec 2026-12-25). Only in a DM where a press counts, and only on a plain text reply.
+        const autoDoneLabel =
+          !yesNo && doneLabel == null && choices == null && args.voice !== true && args.as_owner_to == null &&
+          files.length === 0 && (args.checklist == null || (Array.isArray(args.checklist) && args.checklist.length === 0)) &&
+          !String(chat_id).startsWith('-') && asksHandStep(text) && buttonsCountIn(chat_id) &&
+          yesNoButtonsOn(homedir(), undefined, { warn: safeStderr })
+            ? captions(uiLangOf(homedir())).done
+            : null
 
         // Secretary path (spec §2 C, D-876). Always returns or throws, so the
         // plain-reply code below is never affected. Sending in his name happens
@@ -1467,20 +1477,21 @@ mcp.setRequestHandler(CallToolRequestSchema, async req => {
           const replyMode = access.replyToMode ?? 'first'
           const chunks = chunk(text, limit, mode)
           // D-1161 (queue-keyboard.ts): a plain message into the owner's DM carries the queue buttons on its
-          // LAST chunk — only when no inline markup (yes_no / buttons / done_button) goes there and `queue-keyboard` is on.
+          // LAST chunk — only when no inline markup (yes_no / buttons / done_button / the plugin's own «Готово») goes there and `queue-keyboard` is on.
           // Decided ONCE, before the first chunk: a reply already in progress keeps it when the switch is turned
           // off meanwhile (documented in core docs/owner-delivery-rule.md; r1 f8). settingOn never throws.
           const queueKb = queueKeyboardFor(
             chat_id,
             lockOwnerId(ACCESS_LOCK, readLockedAccess, OWNER_TG_ID),
-            yesNoOn || doneOn || choicesOn,
+            yesNoOn || doneOn || choicesOn || autoDoneLabel != null,
             () => settingOn(QUEUE_KEYBOARD_SWITCH, homedir(), undefined, 'no queue keyboard, message sent without it', { strict: true, warn: safeStderr }),
           )
 
-          // The markup of the LAST message of this reply (at most one of the four; queueKb is null when any button is on).
+          // The markup of the LAST message of this reply (at most one of the five; queueKb is null when any button is on).
           const lastMarkup = {
             ...(yesNoOn ? { reply_markup: { inline_keyboard: yesNoKeyboard(uiLangOf(homedir())) } } : {}),
             ...(doneOn ? { reply_markup: { inline_keyboard: doneKeyboard(doneLabel as string) } } : {}),
+            ...(autoDoneLabel != null ? { reply_markup: { inline_keyboard: doneKeyboard(autoDoneLabel) } } : {}),
             ...(choicesOn ? { reply_markup: { inline_keyboard: choicesKeyboard(choices as string[]) } } : {}),
             ...(queueKb ? { reply_markup: queueKb } : {}),
           }
@@ -1615,9 +1626,10 @@ mcp.setRequestHandler(CallToolRequestSchema, async req => {
             : `sent ${sentIds.length} parts (ids: ${sentIds.join(', ')})`
         const yesNoNote = yesNo ? (yesNoOn ? SUFFIX_ON : !yesNoHere ? SUFFIX_NOT_HERE : SUFFIX_OFF) : ''
         const doneNote = doneLabel != null ? (doneOn ? SUFFIX_DONE_ON : !doneHere ? SUFFIX_DONE_NOT_HERE : SUFFIX_DONE_OFF) : ''
+        const autoDoneNote = autoDoneLabel != null ? suffixDoneAuto(autoDoneLabel) : ''
         firstTalk.onAgentReply(chat_id) // a question of the first talk is open → it is asked once more after this answer
         const choicesNote = choices != null ? (choicesOn ? SUFFIX_BUTTONS_ON : !choicesHere ? SUFFIX_BUTTONS_NOT_HERE : SUFFIX_BUTTONS_OFF) : ''
-        return { content: [{ type: 'text', text: result + voiceNote + yesNoNote + doneNote + choicesNote }] }
+        return { content: [{ type: 'text', text: result + voiceNote + yesNoNote + doneNote + autoDoneNote + choicesNote }] }
       }
       case 'react': {
         assertAllowedChat(args.chat_id as string)

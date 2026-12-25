@@ -138,6 +138,14 @@ arrives as the same reaction envelope with `reaction_added` ✅, `via="button"` 
 👍, so «done» can never pass as «yes» — and the button turns into an inert «✅ <label>».
 ✅ is not a reaction a person can set by hand (Bot API `ReactionTypeEmoji` list).
 
+The plugin puts this button itself (`hand-step.ts`; «Готово» / «Done» / «Selesai» by config `user.language`) when
+`reply` came without one and the text hands the person a step: a terminal or bot command alone in a code block or
+alone on its line in backticks, or a bare address with `authorize` in it alone on its line. The result then says
+`+done button «…», put by the plugin`. It does not when the text next to the command holds it back («do not run»,
+«only if …», a rollback line; ru / en / id), when the message is only the command, when it holds a 👍, in a group,
+where no press could count, with the switch off, or next to `yes_no`, `buttons`, `checklist`, `files`, `voice`,
+`as_owner_to`. Nothing is ever held back or refused for it. A step told in plain words is not seen: pass `done_button`.
+
 ## First talk of a new install (this fork)
 
 `first-talk.ts` sends the first conversation of a **new** install itself — greeting, tips, a few questions with real
