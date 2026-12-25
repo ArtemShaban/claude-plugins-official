@@ -110,6 +110,32 @@ describe('markdownToTelegramHtml — inline constructs', () => {
   })
 })
 
+// Live walk 2026-12-25: a new client's text to fill in lost its «___» and the words between them went bold italic.
+describe('markdownToTelegramHtml — blanks to fill in stay as written', () => {
+  for (const [name, src] of [
+    ['the live text', 'на завтра, субботу 26 декабря, в ___. Жильё: ___. Спален: ___. Ванных: ___. Место пришлю следом.'],
+    ['no space before the blank', 'Жильё:___. Спален:___. Ванных:___.'],
+    ['a word right after the blank', 'от ___до___ часов'],
+    ['long blanks', 'Имя ____, адрес __________, дата _____'],
+    ['a blank on its own line', 'Адрес:\n___\nВремя:\n_____'],
+    ['two-underscore blanks', 'в __. Жильё: __. Спален:__. Ванных:__.'],
+    ['one-underscore blanks', 'в _. Жильё: _. Спален:_. Ванных:_.'],
+    ['a date, a time, a phone', '«__.__.____», «__:__», «__/__/__», «+62 ___-____»'],
+    ['units glued to the blanks', '__ч__мин'],
+  ] as const) {
+    test(name, () => {
+      expect(markdownToTelegramHtml(src)).toBe(src)
+      expect(markdownToTelegramHtml(src, { rich: true })).toBe(src.replaceAll('\n', '<br>'))
+    })
+  }
+
+  test('emphasis next to blanks still works', () => {
+    expect(markdownToTelegramHtml('**Имя:** ___, __важно__, _срочно_, **Тел: ___**')).toBe(
+      '<b>Имя:</b> ___, <b>важно</b>, <i>срочно</i>, <b>Тел: ___</b>',
+    )
+  })
+})
+
 describe('markdownToTelegramHtml — code blocks', () => {
   test('fenced code block with a language tag', () => {
     const src = '```js\nconst x = 1;\n```'
