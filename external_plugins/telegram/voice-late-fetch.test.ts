@@ -222,7 +222,7 @@ describe('criterion 3 — the author keys on every voice placeholder', () => {
 
   test('server.ts: the outer envelope-timeout catch builds the placeholder with the author (static)', () => {
     const s = readFileSync(join(import.meta.dir, 'server.ts'), 'utf8')
-    expect(s).toContain(').catch(() => voicePlaceholder(ctx.message?.caption, author))')
+    expect(s).toContain(').catch(() => voicePlaceholder(caption, author))')
     expect(s).not.toContain("'(voice message)', meta: {}")
   })
 })
@@ -431,9 +431,9 @@ describe('criterion 7 — order: texts after a stalled voice are never held by a
     const emit = s.slice(s.indexOf('const emitDirect = '), s.indexOf('const emitDirect = ') + 400)
     expect(emit).toContain("mcp.notification({ method: 'notifications/claude/channel', params: { content, meta } })")
     expect(emit.includes('void mcp.notification')).toBe(false) // the fetcher awaits it (r1 f2)
-    const sched = s.slice(s.indexOf('lateCandidate = {'), s.indexOf('bodyText = envelope.text'))
+    const sched = s.slice(s.indexOf('lateCandidate = {'), s.indexOf('bodyText = withButtons(ctx.message, envelope.text)'))
     expect(sched).toContain('onLate: (late, lateS) =>')
-    expect(sched).toContain("emitDirect(late.text, { ...baseMeta, ...late.meta, voice_late_s: String(lateS) })")
+    expect(sched).toContain("emitDirect(withButtons(ctx.message, late.text), { ...baseMeta, ...late.meta, voice_late_s: String(lateS) })")
     expect(sched).toContain("voice_lost: '1'")
     expect(sched).toContain('...voiceAuthorMeta(author)')
     expect(sched.includes('deliverWakeWithBuffer')).toBe(false)

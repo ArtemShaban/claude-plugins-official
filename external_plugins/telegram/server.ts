@@ -61,6 +61,7 @@ import {
   type BufferEntry,
 } from './group-buffer'
 import { sendWithAutoFormat, buildVoiceCaption, hasMarkdownTable, markdownToTelegramHtml, RICH_MESSAGE_MAX } from './telegram-format'
+import { messageText, ownTextWithLinks, withButtons } from './message-links'
 import { readRichMessage } from './rich-message'
 import { appendArchive, archiveRoot, inboundTopicName, isTopicServiceMessage, learnTopicName, messageContextMeta, safeAttr, senderDisplayMeta, viaBotMeta } from './tg-archive'
 import { createSecretary, directResultText, loadSecretaryState, previewResultText, secretaryRoot, type SecretaryApi } from './secretary'
@@ -2428,7 +2429,8 @@ function topicWakeIfWatched(ctx: Context): void {
 
 async function handleInbound(
   ctx: Context,
-  text: string,
+  // What the handler read: the raw text or caption, or a label of its own («(photo)», a poll, a rich message).
+  rawText: string,
   downloadImage: (() => Promise<string | undefined>) | undefined,
   attachment?: AttachmentMeta,
   // Archive-line kind for a file-less non-text message (location/contact/poll).
@@ -2440,6 +2442,10 @@ async function handleInbound(
   // unsupported_kind="<kind>" and only the body `(<kind>)`; the kind's content is never passed.
   unsupportedKind?: string,
 ): Promise<void> {
+  // The one string of this message for every reader below (wake, archive line, group buffer, idea inbox): with the
+  // addresses behind its words and buttons (message-links.ts). Decisions read the raw text. A kind the plugin cannot
+  // read passes nothing but its label.
+  const text = unsupportedKind ? rawText : messageText(ctx.message, rawText)
   const result = gate(ctx)
   if (result.action === 'unlisted') {
     // D-1323: the connect wake — this one message only; no archive line, no buffer, no ack, no buttons.
@@ -2573,7 +2579,7 @@ async function handleInbound(
   // pending permission request, emit the structured event instead of
   // relaying as chat. The sender is already gate()-approved at this point
   // (non-allowlisted senders were dropped above), so we trust the reply.
-  const permMatch = PERMISSION_REPLY_RE.exec(text)
+  const permMatch = PERMISSION_REPLY_RE.exec(rawText)
   if (permMatch) {
     void mcp.notification({
       method: 'notifications/claude/channel/permission',
@@ -2819,6 +2825,7 @@ async function handleInbound(
       const author = voiceAuthor({ from: ctx.from, forwardOrigin: ctx.message?.forward_origin }, ownerId)
       const lang = 'auto' // every author (D-1191, owner tg 54696); the config language is for TTS only
       const timeoutMs = whisperTimeoutMs(attachment.duration ?? 0)
+      const caption = ownTextWithLinks(ctx.message)
       const fileId = attachment.file_id
       const sizeHint = attachment.size
       const voiceLogNotice = (reason: string) =>
@@ -2849,7 +2856,7 @@ async function handleInbound(
         run: (audioPath, extraArgs, signal) => runTranscribeCmd(TRANSCRIBE_CMD!, audioPath, lang, { timeoutMs, extraArgs, signal }),
       })
       const envelope = await withTimeout(
-        deliverVoiceTranscript(TRANSCRIBE_CMD != null, ctx.message?.caption, author, {
+        deliverVoiceTranscript(TRANSCRIBE_CMD != null, caption, author, {
           journal,
           download: () => voiceDownload.first(journal),
           transcribe: voiceTranscribe,
@@ -2868,7 +2875,7 @@ async function handleInbound(
           envelopeTimedOut = true
           voiceLogNotice(`voice envelope timed out after ${voiceEnvelopeMs(timeoutMs)}ms`)
         },
-      ).catch(() => voicePlaceholder(ctx.message?.caption, author))
+      ).catch(() => voicePlaceholder(caption, author))
       const deliveredBridge = envelope.meta.transcript_source === 'bridge'
       // Fail-open: voiceLog never throws; the extra try keeps even a bug here off the delivery path.
       try {
@@ -2893,7 +2900,6 @@ async function handleInbound(
         msgId != null &&
         lateFetchWanted({ cmdConfigured: TRANSCRIBE_CMD != null, deliveredBridge, timedOut: envelopeTimedOut, journal })
       ) {
-        const caption = ctx.message?.caption
         lateCandidate = {
           chat: chat_id,
           msg: msgId,
@@ -2907,12 +2913,12 @@ async function handleInbound(
           download: voiceDownload.late,
           transcribe: voiceTranscribe,
           onLate: (late, lateS) =>
-            emitDirect(late.text, { ...baseMeta, ...late.meta, voice_late_s: String(lateS) }),
+            emitDirect(withButtons(ctx.message, late.text), { ...baseMeta, ...late.meta, voice_late_s: String(lateS) }),
           onLost: () =>
-            emitDirect(caption ?? '(voice message)', { ...baseMeta, ...voiceAuthorMeta(author), voice_lost: '1' }),
+            emitDirect(withButtons(ctx.message, caption ?? '(voice message)'), { ...baseMeta, ...voiceAuthorMeta(author), voice_lost: '1' }),
         }
       }
-      bodyText = envelope.text
+      bodyText = withButtons(ctx.message, envelope.text)
       voiceMeta = envelope.meta
     } else if (downloadImage) {
       imagePath = await withTimeout(

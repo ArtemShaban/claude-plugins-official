@@ -5,11 +5,13 @@
  *
  * Pure, never throws: the value comes from Telegram and is DATA. Blocks in order, one per line; table rows as lines
  * with cells separated by « | »; list items with their label, nested blocks indented; captions, credits, details
- * summary, button text, custom-emoji alternative_text and math expressions kept as text; a media or map block → a
+ * summary, button text, the address behind a link or a URL button (`words (address)`, message-links.ts), custom-emoji alternative_text and math expressions kept as text; a media or map block → a
  * marker naming its type. A block or RichText type this reader does not know → its `text` / `blocks` when present,
  * else `[<type>]` — never skipped silently. No length cap (Telegram caps a message at 32 768 characters).
  * Empty result (e.g. a divider only) → the caller treats the message as unreadable.
  */
+
+import { addressAfter } from './message-links'
 
 type Obj = Record<string, unknown>
 
@@ -19,6 +21,17 @@ const str = (v: unknown): string => (typeof v === 'string' ? v : '')
 const oneLine = (v: unknown): string => str(v).replace(/\s+/g, ' ').trim()
 const typeOf = (o: Obj): string => oneLine(o.type) || 'unknown'
 
+/** The words of a node that opens something, then its address (message-links.ts). */
+function linked(text: unknown, address: unknown): string {
+  const words = richText(text)
+  return words + addressAfter(words, address)
+}
+
+/** The address of a rich button: its URL, a login URL or a web app; undefined for a callback button. */
+function buttonAddress(b: Obj): unknown {
+  return b.url ?? (isObj(b.login_url) ? b.login_url.url : undefined) ?? (isObj(b.web_app) ? b.web_app.url : undefined)
+}
+
 /** RichText: a string, an array of RichText, or a typed object (bold, url, custom_emoji, …). */
 export function richText(t: unknown): string {
   if (typeof t === 'string') return t
@@ -27,7 +40,9 @@ export function richText(t: unknown): string {
   switch (t.type) {
     case 'custom_emoji': return str(t.alternative_text)
     case 'mathematical_expression': return str(t.expression)
-    case 'button': return isObj(t.button) ? richText(t.button.text) : ''
+    case 'button': return isObj(t.button) ? linked(t.button.text, buttonAddress(t.button)) : ''
+    case 'url': return linked(t.text, t.url)
+    case 'email_address': return linked(t.text, t.email_address)
     case 'anchor': return '' // a named place in the message, no text
   }
   if ('text' in t) return richText(t.text)
@@ -84,7 +99,7 @@ function blockLines(b: unknown): string[] {
       return [`[map${at}]`, ...captionLines(b.caption)]
     }
     case 'buttons':
-      return [(Array.isArray(b.buttons) ? b.buttons : []).map(x => (isObj(x) ? richText(x.text) : '')).filter(Boolean).join(' | ')]
+      return [(Array.isArray(b.buttons) ? b.buttons : []).map(x => (isObj(x) ? linked(x.text, buttonAddress(x)) : '')).filter(Boolean).join(' | ')]
     case 'animation':
     case 'audio':
     case 'document':

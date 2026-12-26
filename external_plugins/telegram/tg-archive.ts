@@ -19,6 +19,7 @@ import { appendFileSync, closeSync, existsSync, mkdirSync, openSync, readFileSyn
 import { basename, join } from 'path'
 import type { MessageOrigin } from 'grammy/types'
 import { groupBufferPath } from './group-buffer'
+import { ownTextWithLinks } from './message-links'
 import { clipUtf16, safeName } from './text-clip'
 import { forwardDateMeta, forwardOriginMeta, samDataDir } from './voice-delivery'
 
@@ -66,6 +67,8 @@ export type ContextMessage = {
     message_id: number
     text?: string
     caption?: string
+    entities?: readonly unknown[]
+    caption_entities?: readonly unknown[]
     from?: { id: number; username?: string }
     forum_topic_created?: unknown
   }
@@ -86,7 +89,8 @@ export function messageContextMeta(msg: ContextMessage | undefined, envelopeKind
   const repliedTo = msg?.reply_to_message
   if (repliedTo != null && repliedTo.forum_topic_created == null) {
     meta.reply_to_message_id = String(repliedTo.message_id)
-    const repliedSnippet = clipUtf16(safeName(repliedTo.text ?? repliedTo.caption), 300)
+    // The words are cut to 300, then the addresses of the links left inside are added: no address is ever cut in half.
+    const repliedSnippet = safeName(ownTextWithLinks(repliedTo, 300))
     if (repliedSnippet) meta.reply_to_text = repliedSnippet
     if (repliedTo.from) meta.reply_to_user = repliedTo.from.username ?? String(repliedTo.from.id)
   }

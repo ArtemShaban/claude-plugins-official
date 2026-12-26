@@ -594,6 +594,21 @@ describe('labelOf parity with the message:* labels', () => {
     expect(labelOf({ ...b, poll: { question: 'Q', options: [{ text: 'x' }, { text: 'y' }] } }).text).toBe('(poll: Q — x | y)')
     expect(labelOf(b).kind).toBe('other')
   })
+
+  // Spec 2026-12-26-tg-whole-messages AC-8, AC-6: the address behind a word is stored, an invite key in it is not.
+  test('a link behind a word is stored with its address, an invite as start=<INVITE>; URL buttons as the last line', async () => {
+    onConfig()
+    const key = 'K'.repeat(24)
+    const url = `https://t.me/some_bot?start=${key}`
+    await make(fakeApi().api).onBusinessMessage(bmsg({
+      text: 'open the invite now',
+      entities: [{ type: 'text_link', offset: 9, length: 6, url }],
+      reply_markup: { inline_keyboard: [[{ text: 'Join', url }]] },
+    }))
+    const [l] = storedLines(MAXIM)
+    expect(l.text).toBe('open the invite (https://t.me/some_bot?start=<INVITE>) now\n[buttons: Join → https://t.me/some_bot?start=<INVITE>]')
+    expect(JSON.stringify(l)).not.toContain(key)
+  })
 })
 
 // ── fix round 1 (review F1/F2, security F1) ───────────────────────────────
