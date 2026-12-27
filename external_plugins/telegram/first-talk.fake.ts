@@ -178,8 +178,12 @@ export function runTalk(at: { home: string }, tg: ReturnType<typeof fakeTelegram
     ...over,
   })
   let msgId = 1000
-  const say = (text: string, m: Partial<TalkMessage> = {}) =>
-    talk.onMessage({ chatId: OWNER, fromId: OWNER, private: true, msgId: msgId++, kind: 'text', text, forwarded: false, firstName: 'Maya', ...m })
+  // As the server does: a message is seen when it comes in, and handed over when its photo or voice is here.
+  const say = (text: string, m: Partial<TalkMessage> = {}) => {
+    const msg = { chatId: OWNER, fromId: OWNER, private: true, msgId: msgId++, kind: 'text', text, forwarded: false, firstName: 'Maya', ...m }
+    talk.onArrival(msg.chatId, msg.fromId, msg.msgId)
+    return talk.onMessage(msg)
+  }
   const last = () => tg.seen.filter(m => !m.deleted && !m.removesField).at(-1)!
   const press = (key: string, p: { messageId?: number; fromId?: string; chatId?: string; chatType?: string; step?: string } = {}) => {
     const on = [...tg.seen].reverse().find(m => m.rows?.flat().some(b => b.data?.endsWith(`:${key}`) && (!p.step || b.data.startsWith(`ft:${p.step}:`))))

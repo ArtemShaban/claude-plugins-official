@@ -4,10 +4,10 @@
  * core's real file too, texts, rows and word lists included.
  */
 import { afterEach, describe, expect, test } from 'bun:test'
-import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'fs'
-import { dirname, join } from 'path'
+import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'fs'
+import { basename, dirname, join } from 'path'
 import { env } from 'process'
-import { DATA_NAME, DATA_NAME_V6, logPathOf, statePathOf, type TalkButton, type TalkData } from './first-talk'
+import { DATA_NAME, DATA_NAME_V6, logPathOf, statePathOf, stopPathOf, type TalkButton, type TalkData } from './first-talk'
 import { OWNER, answerUntil, fakeInstall, fakeTelegram, refusal, runTalk, until, type Seen } from './first-talk.fake'
 
 type Lang = 'en' | 'ru' | 'id'
@@ -104,6 +104,9 @@ function writeState(home: string, s: unknown): void {
   writeFileSync(statePathOf(home), JSON.stringify(s))
 }
 
+/** The session ends the questions (script-v6.md, B8). */
+const stop = (home: string) => writeFileSync(stopPathOf(home), '')
+
 type Opt = { lang?: Lang; v6?: unknown; live?: unknown; state?: unknown; over?: Record<string, unknown>; mine?: boolean }
 function setup(data: TalkData, o: Opt = {}) {
   const v6 = o.v6 === undefined ? { ...data, only_for: o.mine === false ? ['999'] : [OWNER] } : o.v6
@@ -115,7 +118,7 @@ function setup(data: TalkData, o: Opt = {}) {
   if (o.state) writeState(at.home, o.state)
   const tg = fakeTelegram('Maya')
   const w = { at, tg, ...runTalk(at, tg, { storyWaitMs: 60_000, ...o.over }) }
-  running.push({ end: () => { if (w.talk.active()) { writeState(at.home, { ...w.state(), step: 'done' }); void w.say('x') } } })
+  running.push({ end: () => { if (w.talk.active()) { stop(at.home); void w.say('x') } } })
   return w
 }
 type W = ReturnType<typeof setup>
@@ -152,6 +155,10 @@ const ackOf = (data: TalkData, id: string, key: string, lang: Lang) => data.scre
 const real = env.FIRST_TALK_SKILL ? join(env.FIRST_TALK_SKILL, DATA_NAME_V6) : ''
 const FILES: [string, TalkData][] = [['stand-in', STAND_IN]]
 if (real && existsSync(real)) FILES.push(['core file', JSON.parse(readFileSync(real, 'utf8'))])
+
+test.skipIf(!real)('the stop file has the name core tells the session', () => {
+  expect(readFileSync(join(dirname(real), 'script-v6.md'), 'utf8')).toContain(`state/onboarding/${basename(stopPathOf('/x'))}`)
+})
 
 describe('which script (A2)', () => {
   const first = async (o: Opt) => { const w = await greeted(STAND_IN, o); return [w.tg.seen[0].text, w.state().script] }
@@ -282,145 +289,211 @@ describe.each(FILES)('%s', (_file, data) => {
     await w.say((data.screens.S4.buttons!.skip.label as { en: string }).en)
     expect(w.state().step).toBe('S6')
   })
-  // ── fix round 1 (sam-data dev/reviews/2026-12-27-onboarding-v6-plugin-review.json) ──
+  // ── the findings of the two reviews (sam-data dev/analysis/2026-12-27-onboarding-v6-plugin-architect.md) ──
 
   describe('the session ends the questions while the plugin is busy (session-done-overwritten)', () => {
-    /** As the session writes it (script-v6.md B8): the file as read, `step: done`, put in place by a rename. */
-    const sessionEnds = (home: string, read: object) => {
-      writeFileSync(`${statePathOf(home)}.session`, JSON.stringify({ ...read, step: 'done' }))
-      renameSync(`${statePathOf(home)}.session`, statePathOf(home))
-    }
-    const quiet = async (w: W, sends: number) => {
+    const quiet = async (w: W, sends: number, answers: object) => {
       await wait(150)
-      expect([w.tg.seen.length, w.events, w.talk.active(), w.state().step]).toEqual([sends, [], false, 'done'])
-      expect(w.state().done_at).toBeUndefined() // the session's mark, not ours
+      expect([w.tg.seen.length, w.events, w.talk.active(), w.state().step, existsSync(stopPathOf(w.at.home))]).toEqual([sends, [], false, 'done', false])
+      expect(w.state().answers).toMatchObject(answers)
+      expect(w.state()).toMatchObject({ open: false, done_at: expect.any(String) })
+      expect(w.state().messages.done).toBeUndefined()
+      const tg = fakeTelegram('Maya')
+      const again = runTalk(w.at, tg)
+      again.talk.begin()
+      await wait(30)
+      expect([tg.seen.length, again.talk.active()]).toEqual([0, false])
     }
-    test('during the closing words on S6t: the answer stays, no hand-over', async () => {
+    test('during the closing words on S6t', async () => {
       const w = await at(data, 'S6t', {}, { S4b: ['week'] })
-      const stale = w.state() // read by the session before he pressed
       w.tg.slow.sendMessage = 60
       const n = w.tg.seen.length
       const p = w.press('ticket')
       await wait(20)
-      sessionEnds(w.at.home, stale)
+      expect(w.state()).toMatchObject({ step: 'S6t', answers: { S6t: { key: 'ticket' } } }) // kept before they are out
+      stop(w.at.home)
       await p
-      await quiet(w, n + 1) // the closing was on its way already
-      expect(w.state().answers.S6t).toEqual({ key: 'ticket' })
+      await quiet(w, n + 1, { S6t: { key: 'ticket' } }) // the closing was on its way already
     })
-    test('between two tries of a send: no further try, no hand-over', async () => {
+    test('between two tries of a send', async () => {
       const w = await at(data, 'home', { over: { retryBaseMs: 80 } })
       w.tg.failSends = [new Error('network down')]
       const n = w.tg.seen.length
       const p = w.press('no')
       await wait(30)
-      sessionEnds(w.at.home, w.state())
+      stop(w.at.home)
       await p
-      await quiet(w, n)
-      expect(w.state().answers.home).toEqual({ key: 'no' })
+      await quiet(w, n, { home: { key: 'no' } })
     })
-    // S6 «Skip» writes twice: the answer, then, its closing words out, the end of the talk.
-    test.each([['a question', 'home', 'no', 1, 0], ['the answer on the last screen', 'S6', 'skip', 1, 0], ['the end of the talk', 'S6', 'skip', 2, 1]] as const)('between our read of the file and our write (%s): its mark stays', async (_n, step, key, write, sent) => {
-      let left = 0
-      let end: (() => void) | undefined
-      const w = await at(data, step, { over: { beforeStateWrite: () => { if (--left === 0) end!() } } })
-      const read = w.state()
+    test('while a question is on its way; the session answers before it lands', async () => {
+      const w = await at(data, 'home')
+      w.tg.slow.sendMessage = 60
       const n = w.tg.seen.length
-      end = () => sessionEnds(w.at.home, read)
-      left = write
-      await w.press(key)
-      expect(left).toBeLessThanOrEqual(0)
-      expect(w.state().answers[step]).toEqual({ key })
-      await quiet(w, n + sent)
+      const p = w.press('no')
+      await wait(20)
+      stop(w.at.home)
+      w.talk.onAgentReply(OWNER)
+      await p
+      await quiet(w, n + 1, { home: { key: 'no' } })
+    })
+    test('with a restart before the plugin has looked', async () => {
+      const w = await at(data, 'home')
+      await w.press('no')
+      const n = w.tg.seen.length
+      stop(w.at.home)
+      const tg = fakeTelegram('Maya')
+      const again = runTalk(w.at, tg)
+      again.talk.begin()
+      await wait(40)
+      expect([tg.seen.length, again.talk.active(), again.events]).toEqual([0, false, []])
+      expect(w.state().answers.home).toEqual({ key: 'no' })
+      expect(w.tg.seen).toHaveLength(n)
+    })
+    test('as his own task comes in: it is the session\'s, with no hand-over on it', async () => {
+      const w = await at(data, 'S6')
+      stop(w.at.home)
+      expect(await w.say('find me a dentist')).toBeNull()
+      expect([w.events, w.state().step, w.talk.active()]).toEqual([[], 'done', false])
     })
   })
 
-  test('the session ends the questions as his own task comes in: no hand-over attributes on it', async () => {
-    let end: (() => void) | undefined
-    const w = await at(data, 'S6', { over: { beforeStateWrite: () => end?.() } })
-    const read = w.state()
-    end = () => {
-      end = undefined
-      writeFileSync(`${statePathOf(w.at.home)}.session`, JSON.stringify({ ...read, step: 'done' }))
-      renameSync(`${statePathOf(w.at.home)}.session`, statePathOf(w.at.home))
-    }
-    expect(await w.say('find me a dentist')).toBeNull()
-    expect([w.events, w.state().step, w.talk.active()]).toEqual([[], 'done', false])
-  })
-
-  describe('a reply is matched to what the session had (reply-attribution)', () => {
-    test('a question nobody answered long ago does not count for a later story', async () => {
-      const w = await at(data, 'S2-data', { over: { storyWaitMs: 60 } })
-      await w.say('is that so?')
-      await wait(90)
-      await w.press('next')
-      await w.say('I build a house')
-      expect(w.state().story).toMatchObject({ parts: 1 })
+  describe('a reply is matched to the message it answers (reply-attribution)', () => {
+    /** A message on its way: seen by the channel, not handed over yet. */
+    const arrives = (w: W, msgId: number) => w.talk.onArrival(OWNER, OWNER, msgId)
+    test('two and three messages, one recap for all of them, to the last → the question 3 s later', async () => {
+      for (const ids of [[2070, 2071], [2070, 2071, 2072]]) for (const to of [ids.at(-1), undefined]) {
+        const w = await at(data, 'listen')
+        const n = shown(w).length
+        for (const msgId of ids) await w.say('more', { msgId })
+        w.talk.onAgentReply(OWNER, to)
+        await until(() => w.state().open)
+        await wait(60)
+        expect(shown(w)).toHaveLength(n + 1)
+        expect(w.last().text).toBe(want(data, 'home', 'en'))
+      }
     })
-    test('two messages of the story before the first answer: it opens nothing, the second one does', async () => {
+    test('an answer to the first message only opens nothing; the answer to the second does', async () => {
       const w = await at(data, 'listen')
       const n = shown(w).length
-      await w.say('one')
-      await w.say('two')
-      w.talk.onAgentReply(OWNER)
+      await w.say('one', { msgId: 2070 })
+      await w.say('two', { msgId: 2071 })
+      w.talk.onAgentReply(OWNER, 2070)
       await wait(80)
       expect(shown(w)).toHaveLength(n)
-      w.talk.onAgentReply(OWNER)
+      w.talk.onAgentReply(OWNER, 2071)
       await until(() => w.state().open)
       expect(shown(w)).toHaveLength(n + 1)
     })
-    test('one answer for both: the question comes at the deadline, without the ready line', async () => {
-      const w = await at(data, 'listen', { over: { storyWaitMs: 150 } })
-      await w.say('one')
-      await w.say('two')
-      w.talk.onAgentReply(OWNER)
+    test.each([['photo', undefined], ['voice', true]] as const)('a %s still on its way: an answer to what came before opens nothing, with or without reply_to', async (kind, transcribed) => {
+      for (const to of [2070, undefined]) {
+        const w = await at(data, 'listen')
+        const n = shown(w).length
+        await w.say('one', { msgId: 2070 })
+        arrives(w, 2071)
+        w.talk.onAgentReply(OWNER, to)
+        await wait(80)
+        expect(shown(w)).toHaveLength(n)
+        expect(await w.say('two', { msgId: 2071, kind, transcribed })).toMatchObject({ meta: { first_talk: 'story' } })
+        await wait(60)
+        expect(shown(w)).toHaveLength(n)
+        w.talk.onAgentReply(OWNER, 2071)
+        await until(() => w.state().open)
+        expect(shown(w)).toHaveLength(n + 1)
+      }
+    })
+    test('it comes in during the 3 s after the recap → the question waits for its answer', async () => {
+      const w = await at(data, 'listen', { over: { repeatAfterMs: 80 } })
+      const n = shown(w).length
+      await w.say('one', { msgId: 2070 })
+      w.talk.onAgentReply(OWNER, 2070)
+      await wait(20)
+      arrives(w, 2071)
+      await wait(150)
+      expect(shown(w)).toHaveLength(n)
+    })
+    test.each(['photo', 'voice'])('a %s that hangs longer than the wait: the question at the deadline, with the ready line; then it is his story still, and nothing repeats', async kind => {
+      const w = await at(data, 'listen', { over: { storyWaitMs: 120 } })
+      const n = shown(w).length
+      await w.say('one', { msgId: 2070 })
+      w.tg.nextId = 3000 // the next question comes after his second message
+      const t0 = Date.now()
+      await wait(60)
+      arrives(w, 2071)
       await until(() => w.state().open)
-      expect(w.last().text).toBe(want(data, 'home', 'en'))
+      expect(Date.now() - t0).toBeGreaterThanOrEqual(175)
+      expect(Date.now() - t0).toBeLessThan(1500) // the file never came
+      expect(w.last().text).toBe(want(data, 'home', 'en', data.screens.listen.late!.en))
+      const before = w.state()
+      expect(await w.say('two', { msgId: 2071, kind, transcribed: true })).toEqual({ meta: { first_talk_step: 'home', first_talk: 'story' } })
+      w.talk.onAgentReply(OWNER, 2071)
+      await wait(80)
+      expect([shown(w).length, w.state()]).toEqual([n + 1, before])
+    })
+    test('a photo that takes long to fetch: the wait runs from the moment it came in, not from its hand-over', async () => {
+      const w = await at(data, 'listen', { over: { storyWaitMs: 400 } })
+      await w.say('one', { msgId: 2070 })
+      const t0 = Date.now()
+      arrives(w, 2071)
+      await wait(300)
+      await w.talk.onMessage({ chatId: OWNER, fromId: OWNER, private: true, msgId: 2071, kind: 'photo', text: '', forwarded: false })
+      expect(w.state().story!.until! - t0).toBeLessThan(450)
+      await until(() => w.state().open)
+    })
+    test('the first message is answered, the second one hangs → the question at the deadline has the ready line', async () => {
+      const w = await at(data, 'listen', { over: { storyWaitMs: 120, repeatAfterMs: 60 } })
+      await w.say('one', { msgId: 2070 })
+      w.talk.onAgentReply(OWNER, 2070)
+      arrives(w, 2071)
+      await until(() => w.state().open)
+      expect(w.last().text).toBe(want(data, 'home', 'en', data.screens.listen.late!.en))
     })
     test('a question the session still has: its answer is not the answer to the story told after it', async () => {
       const w = await at(data, 'S2-data')
-      expect(await w.say('is that so?')).toEqual({ meta: { first_talk_step: 'S2-data' } })
+      expect(await w.say('is that so?', { msgId: 2069 })).toEqual({ meta: { first_talk_step: 'S2-data' } })
       await w.press('next')
       const n = shown(w).length
-      await w.say('I build a house')
-      w.talk.onAgentReply(OWNER)
+      await w.say('I build a house', { msgId: 2070 })
+      w.talk.onAgentReply(OWNER, 2069)
       await wait(80)
       expect(shown(w)).toHaveLength(n)
-      w.talk.onAgentReply(OWNER)
+      w.talk.onAgentReply(OWNER, 2070)
       await until(() => w.state().open)
       expect(shown(w)).toHaveLength(n + 1)
     })
     test('the recap comes after the time ran out, then the answer to his question: one repeat, after the answer', async () => {
       const w = await at(data, 'listen', { over: { storyWaitMs: 40 } })
-      await w.say('reports')
+      await w.say('reports', { msgId: 2070 })
       await until(() => w.state().open)
-      expect(await w.say('what is this for?')).toEqual({ meta: { first_talk_step: 'home' } })
+      expect(await w.say('what is this for?', { msgId: 2071 })).toEqual({ meta: { first_talk_step: 'home' } })
       const n = shown(w).length
-      w.talk.onAgentReply(OWNER) // the late recap
+      w.talk.onAgentReply(OWNER, 2070) // the late recap
       await wait(80)
       expect(shown(w)).toHaveLength(n)
-      w.talk.onAgentReply(OWNER) // the answer
+      w.talk.onAgentReply(OWNER, 2071) // the answer
       await until(() => shown(w).length === n + 1)
       await wait(60)
       expect(shown(w)).toHaveLength(n + 1)
       expect(w.last().text).toBe(want(data, 'home', 'en'))
     })
-    test('a message still on its way here when the wait ends goes first', async () => {
-      let chain: Promise<unknown> = Promise.resolve()
-      const behind = (job: () => Promise<void>) => (chain = chain.then(job))
-      const w = await at(data, 'listen', { over: { behindHisMessages: behind } })
+  })
+
+  describe('written before the question came', () => {
+    test('the second half of a story, of an answer: to the session as a story; it answers nothing, nothing repeats', async () => {
+      const w = await at(data, 'work')
+      await w.say('I rent out bikes')
       const n = shown(w).length
-      await w.say('one')
-      let arrived!: () => void
-      chain = new Promise<void>(r => { arrived = r }).then(() => w.say('two', { kind: 'photo' }))
-      w.talk.onAgentReply(OWNER)
+      const before = w.state()
+      expect(await w.say('and boats', { msgId: 50 })).toEqual({ meta: { first_talk_step: before.step, first_talk: 'story' } })
+      w.talk.onAgentReply(OWNER, 50)
       await wait(80)
-      expect(shown(w)).toHaveLength(n)
-      arrived()
-      await wait(80)
-      expect(shown(w)).toHaveLength(n)
-      w.talk.onAgentReply(OWNER)
-      await until(() => w.state().open)
-      expect(shown(w)).toHaveLength(n + 1)
+      expect([shown(w).length, w.state()]).toEqual([n, before])
+    })
+    test('a greeting → nobody; «пауза» still pauses', async () => {
+      const w = await at(data, 'home', { lang: 'ru' })
+      expect(await w.say('спасибо', { msgId: 50 })).toEqual({ consumed: true })
+      expect(w.state().answers.home).toBeUndefined()
+      expect(await w.say('пауза', { msgId: 51 })).toEqual({ meta: { first_talk_step: 'home' } })
+      expect(w.state().paused).toBe(true)
     })
   })
 
@@ -438,28 +511,26 @@ describe.each(FILES)('%s', (_file, data) => {
         w = { tg, ...again }
       }
       const n = w.tg.seen.length
-      expect(await w.say('Пауза')).toEqual({ meta: { first_talk_step: first.state().step } })
+      expect(await w.say('Пауза')).toEqual({ meta: { first_talk_step: 'listen' } })
       w.talk.onAgentReply(OWNER)
       await wait(60)
       expect(w.tg.seen).toHaveLength(n)
-      expect(first.state()).toMatchObject({ open: false, paused: true })
+      expect(first.state()).toMatchObject({ open: false, story: { until: null } })
       expect(await w.say('Продолжим')).toEqual({ consumed: true })
       expect(w.tg.seen.slice(n).map(m => m.text)).toEqual([want(data, 'home', 'ru')])
     })
   })
 
   describe('a greeting presses nothing (greetings-advance)', () => {
-    test.each(['S1b', 'S2-data'])('%s: greeting, thanks and an emoji keep the screen; «ок», the label and the press go on', async step => {
-      for (const text of ['hi', 'Привет!', 'thanks', 'спасибо', '👍']) {
+    test.each(['S1b', 'S2-data'])('%s: greeting, thanks and an emoji keep the screen; «ок?» too; the label and the press go on', async step => {
+      for (const text of ['hi', 'Привет!', 'thanks', 'спасибо', '👍', 'ок?', 'ok']) {
         const w = await at(data, step)
         await w.say(text)
         expect([text, w.state().step]).toEqual([text, step])
       }
-      for (const text of ['ok', 'Ок!', (data.screens[step].buttons!.next.label as { en: string }).en]) {
-        const w = await at(data, step)
-        expect(await w.say(text)).toEqual({ consumed: true })
-        expect([text, w.state().step !== step]).toEqual([text, true])
-      }
+      const said = await at(data, step)
+      expect(await said.say((data.screens[step].buttons!.next.label as { en: string }).en)).toEqual({ consumed: true })
+      expect(said.state().step).not.toBe(step)
       const w = await at(data, step)
       await w.press('next')
       expect(w.state().step).not.toBe(step)
@@ -470,8 +541,8 @@ describe.each(FILES)('%s', (_file, data) => {
     test.each(['work', 'home', 'fun'])('%s: a rich message is his typed words', async step => {
       const w = await at(data, step)
       if (step === 'home') await w.press('other')
-      expect(await w.say('I rent out bikes', { kind: 'rich_message', msgId: 90 })).toEqual({ consumed: true })
-      expect(w.state().answers[step]).toEqual({ msg: 90 })
+      expect(await w.say('I rent out bikes', { kind: 'rich_message', msgId: 2090 })).toEqual({ consumed: true })
+      expect(w.state().answers[step]).toEqual({ msg: 2090 })
     })
     test('a rich message on S5 is a story, a forwarded one on «listen» too; unreadable ones are neither', async () => {
       const s5 = await at(data, 'S5')
@@ -480,88 +551,66 @@ describe.each(FILES)('%s', (_file, data) => {
       expect(await listen.say('(rich_message)', { kind: 'unreadable' })).toEqual({ meta: { first_talk_step: 'listen' } })
       expect(await listen.say('forwarded report', { kind: 'rich_message', forwarded: true })).toMatchObject({ meta: { first_talk: 'story' } })
     })
-    const late = (w: W, step: string, text = 'I rent out bikes') =>
-      w.talk.onLateVoice({ chatId: OWNER, fromId: OWNER, private: true, msgId: 91, kind: 'voice', text, transcribed: true, forwarded: false }, step)
-    test.each(['work', 'fun', 'home', 'surf'])('%s: the words of a late transcript answer the question they were said to, once', async step => {
+    test.each(['work', 'fun', 'home', 'surf'])('%s: a voice nobody could write down is the answer; the session gets it, nothing repeats', async step => {
       const w = await at(data, step)
       if (step === 'home' || step === 'surf') await w.press('other')
-      expect(await w.say('(voice message)', { kind: 'voice', msgId: 91 })).toEqual({ meta: { first_talk_step: step } })
-      expect(await late(w, step)).toEqual({ consumed: true })
-      expect(w.state().answers[step]).toEqual({ msg: 91 })
-      const after = w.state()
-      expect(await late(w, step)).toBeNull()
-      expect(w.state()).toEqual(after)
-    })
-    test('a late transcript of a closed question answers nothing', async () => {
-      const w = await at(data, 'work')
-      await w.say('(voice message)', { kind: 'voice' })
-      await w.press('skip')
-      const before = w.state()
-      expect(await late(w, 'work')).toBeNull()
-      expect(w.state()).toEqual(before)
-    })
-    test('a late transcript of a story still waited for is part of it', async () => {
-      const w = await at(data, 'listen')
-      await w.say('(voice message)', { kind: 'voice' })
+      expect(await w.say('(voice message)', { kind: 'voice', msgId: 2091 })).toEqual({ meta: { first_talk_step: step } })
+      expect(w.state().answers[step]).toEqual({ msg: 2091 })
+      expect(w.state().step).not.toBe(step)
       const n = shown(w).length
-      w.talk.onAgentReply(OWNER) // «got it, I will write it down»
-      expect(await late(w, 'listen', 'reports every Monday')).toEqual({ meta: { first_talk_step: 'listen', first_talk: 'story' } })
-      await wait(80)
+      w.talk.onAgentReply(OWNER, 2091)
+      await wait(60)
       expect(shown(w)).toHaveLength(n)
-      w.talk.onAgentReply(OWNER)
-      await until(() => w.state().open)
-      expect(shown(w)).toHaveLength(n + 1)
+      expect(await w.say('пауза')).toEqual({ meta: { first_talk_step: w.state().step } })
+      expect(w.state().paused).toBe(true)
     })
   })
 
-  describe('a question that reads like a button (free-text-button-collision)', () => {
+  describe('a button\'s words (free-text-button-collision)', () => {
     const label = (step: string, key: string) => (data.screens[step].buttons![key].label as { en: string }).en
-    test.each(['home', 'surf', 'sport', 'travel', 'cook'])('%s: a question before «another, I will tell», the answer after it; a press keeps its key', async step => {
-      for (const text of [`${label(step, 'sometimes')}?`, `${label(step, 'yes')}?`]) {
+    test.each(['home', 'surf', 'sport', 'travel', 'cook'])('%s: the button before «another, I will tell», his words after it; a press keeps its key', async step => {
+      for (const voice of [false, true]) for (const text of [label(step, 'yes'), `${label(step, 'yes')}?`, `${label(step, 'sometimes')}?`, label(step, 'no')]) {
+        const m = voice ? { kind: 'voice', transcribed: true } : {}
         const w = await at(data, step)
-        expect(await w.say(text, { msgId: 80 })).toEqual({ meta: { first_talk_step: step } })
-        expect(w.state().answers[step]).toBeUndefined()
         await w.press('other')
-        expect(await w.say(text, { msgId: 81 })).toEqual({ consumed: true })
-        expect(w.state().answers[step]).toEqual({ msg: 81 })
+        expect(await w.say(text, { msgId: 2081, ...m })).toEqual({ consumed: true })
+        expect(w.state().answers[step]).toEqual({ msg: 2081 })
       }
       const w = await at(data, step)
-      await w.press('other')
-      await w.press('sometimes')
-      expect(w.state().answers[step]).toEqual({ key: 'sometimes' })
-    })
-    test('on «fun» a question is his answer at once; the label alone is the button', async () => {
-      const w = await at(data, 'fun')
-      expect(await w.say(`${label('fun', 'surf')}?`, { msgId: 82 })).toEqual({ consumed: true })
-      expect(w.state().answers.fun).toEqual({ msg: 82 })
-      const b = await at(data, 'fun')
-      await b.say(label('fun', 'surf'))
-      expect(b.state().answers.fun).toEqual({ key: 'surf' })
+      await w.say(label(step, 'yes'))
+      expect(w.state().answers[step]).toEqual({ key: 'yes' })
+      const p = await at(data, step)
+      await p.press('other')
+      await p.press('yes')
+      expect(p.state().answers[step]).toEqual({ key: 'yes' })
     })
   })
 
   describe('the closing words Telegram did not take (closing-send-discarded)', () => {
-    test.each([['taken', false], ['refused', true]])('S6t, %s', async (_n, refused) => {
+    test('S6t: refused → his answer is kept, no hand-over; his next message brings them, once, then the hand-over', async () => {
       const w = await at(data, 'S6t', {}, { S4b: ['week'] })
-      if (refused) w.tg.failSends = [refusal(403, 'Forbidden: bot was blocked by the user')]
+      const closing = plain((data.screens.S6t.buttons!.ticket.closing as { en: string }).en)
+      w.tg.failSends = [refusal(403, 'Forbidden: bot was blocked by the user')]
       const n = shown(w).length
       await w.press('ticket')
-      const closing = plain((data.screens.S6t.buttons!.ticket.closing as { en: string }).en)
-      expect(shown(w).slice(n).map(m => m.text)).toEqual(refused ? [] : [closing])
+      expect([shown(w).length, w.events.length, w.state().step, w.state().answers.S6t]).toEqual([n, 0, 'S6t', { key: 'ticket' }])
+      await w.press('ticket')
+      expect(w.events).toHaveLength(0)
+      expect(await w.say('hello?')).toBeNull()
+      expect(shown(w).slice(n).map(m => m.text)).toEqual([closing])
       expect(w.events).toHaveLength(1)
       expect(w.events[0].content).toContain('S6t: ticket')
-      expect(w.events[0].content.includes('its closing did NOT reach him')).toBe(refused)
-      expect(w.state().answers.S6t).toEqual({ key: 'ticket' })
     })
-  })
-
-  test('«ok» on a screen with one button is that button; a question there goes to the session', async () => {
-    const w = await at(data, 'S1b')
-    expect(await w.say('ok')).toEqual({ consumed: true })
-    expect(w.state().step).toBe('S2-data')
-    expect(await w.say('is that so?')).toEqual({ meta: { first_talk_step: 'S2-data' } })
-    expect(await w.say('Ok')).toEqual({ consumed: true })
-    expect(w.state().step).toBe('S5')
+    test('S6t: a restart before they are out → they come once, then the hand-over', async () => {
+      const w = await at(data, 'S6t', {}, { S4b: ['week'] })
+      w.tg.failSends = [refusal(400, 'Bad Request')]
+      await w.press('ticket')
+      const tg = fakeTelegram('Maya')
+      const again = runTalk(w.at, tg)
+      again.talk.begin()
+      await until(() => again.events.length === 1)
+      expect(tg.seen.map(m => m.text)).toEqual([plain((data.screens.S6t.buttons!.ticket.closing as { en: string }).en)])
+    })
   })
 
   // The inputs of the review's probe own-words.ts, each refused by the live S4a.
@@ -577,15 +626,15 @@ describe.each(FILES)('%s', (_file, data) => {
         await w.press('other')
         expect(w.state().telling).toBe(true)
       }
-      expect(await w.say(text, { msgId: 77, ...(voice ? { kind: 'voice', transcribed: true } : {}) })).toEqual({ consumed: true })
-      expect(w.state().answers[step]).toEqual({ msg: 77 })
+      expect(await w.say(text, { msgId: 2077, ...(voice ? { kind: 'voice', transcribed: true } : {}) })).toEqual({ consumed: true })
+      expect(w.state().answers[step]).toEqual({ msg: 2077 })
       expect(w.state().telling).toBeUndefined()
       expect(w.last().text).toBe(want(data, w.state().step, lang, data.screens[step].ack![lang]))
       w.talk.onAgentReply(OWNER)
       await wait(40)
       expect(shown(w).filter(m => m.text.endsWith(plain(data.screens[step].messages[0][lang])))).toHaveLength(1)
       await answerUntil(w, { eat: ['skip'], home: ['skip'], fun: ['skip'], ...PLACE })
-      expect(w.events[0].content).toMatch(new RegExp(`${step}: his own words «.*» \\(msg 77\\)`))
+      expect(w.events[0].content).toMatch(new RegExp(`${step}: his own words «.*» \\(msg 2077\\)`))
     })
     test.each(['work', 'home', 'fun', 'surf'])('%s: «пауза» still pauses, «продолжим» asks again, his words then are the answer', async step => {
       const w = await at(data, step, { lang: 'ru' })
@@ -622,9 +671,10 @@ describe.each(FILES)('%s', (_file, data) => {
       const w = await at(data, step, {}, step === 'most' || step === 'none' ? { eat: ['dunno'], ...cards(step === 'most' ? [2] : []) } : {})
       const n = shown(w).length
       const typed = w.tg.calls.filter(c => c === 'sendChatAction').length
-      expect(await w.say('Every Monday the zebra report', { msgId: 70, ...m })).toEqual({ meta: { first_talk_step: step, first_talk: 'story' } })
-      expect(w.tg.calls.filter(c => c === 'sendChatAction').length).toBe(typed + 1)
-      expect(await w.say('and the zebra again', { msgId: 71 })).toEqual({ meta: { first_talk_step: step, first_talk: 'story' } })
+      expect(await w.say('Every Monday the zebra report', { msgId: 2070, ...m })).toEqual({ meta: { first_talk_step: step, first_talk: 'story' } })
+      expect(w.tg.calls.filter(c => c === 'sendChatAction').length).toBeGreaterThan(typed)
+      expect(await w.say('and the zebra again', { msgId: 2071 })).toEqual({ meta: { first_talk_step: step, first_talk: 'story' } })
+      expect(readFileSync(statePathOf(w.at.home), 'utf8')).not.toContain('zebra')
       await w.press('skip', { step }) // an old button under it
       await wait(60)
       expect(shown(w)).toHaveLength(n)
@@ -638,7 +688,7 @@ describe.each(FILES)('%s', (_file, data) => {
       w.talk.onAgentReply(OWNER)
       await wait(60)
       expect(shown(w)).toHaveLength(n + 1)
-      expect(w.state().answers[step].msg).toBe(70)
+      expect(w.state().answers[step].msg).toBe(2070)
       expect(events(w).filter(e => /story/.test(e))).toEqual([`${step} story`, `${step} story-answered`])
       expect(readFileSync(statePathOf(w.at.home), 'utf8') + readFileSync(logPathOf(w.at.home), 'utf8')).not.toContain('zebra')
     })
@@ -662,13 +712,12 @@ describe.each(FILES)('%s', (_file, data) => {
       expect(w.state().open).toBe(false)
       w.talk.onAgentReply(OWNER)
       expect(await w.say('ok')).toEqual({ consumed: true })
-      await until(() => w.state().open)
-      expect(w.state().step).toBe('home')
+      expect(w.state()).toMatchObject({ step: 'home', open: true })
     })
     test('«пауза» in the story: no question after the answer or a restart; «продолжим» brings it, once', async () => {
       const w = await at(data, 'listen', { lang: 'ru' })
       await w.say('отчёты')
-      expect(await w.say('пауза')).toEqual({ meta: { first_talk_step: 'listen', first_talk: 'story' } })
+      expect(await w.say('пауза')).toEqual({ meta: { first_talk_step: 'listen' } })
       const n = shown(w).length
       w.talk.onAgentReply(OWNER)
       await wait(60)
@@ -703,32 +752,25 @@ describe.each(FILES)('%s', (_file, data) => {
       expect(readFileSync(statePathOf(w.at.home), 'utf8')).not.toContain('zebra')
       expect(again.state().story).toBeUndefined()
     })
-    test('a restart between the answer and the question: it comes after the delay, once, with no ready line', async () => {
-      const w = await at(data, 'listen', { over: { repeatAfterMs: 60_000 } })
+    test.each([['before the time is over', 200], ['after it', 40]] as const)('a restart between the answer and the question, %s: it comes once, at its time, with no ready line', async (_n, delay) => {
+      const w = await at(data, 'listen', { over: { repeatAfterMs: delay } })
       await w.say('reports')
+      const t0 = Date.now()
+      w.tg.allowed = false // the first process sends nothing more
       w.talk.onAgentReply(OWNER)
-      const { tg } = restart(w, { repeatAfterMs: 120 })
-      await wait(40)
-      expect(asked(tg)).toEqual([])
+      await wait(80)
+      const { tg } = restart(w, { repeatAfterMs: 60_000 })
       await until(() => tg.seen.length > 0)
-      await wait(150)
+      expect(Date.now() - t0).toBeGreaterThanOrEqual(delay)
+      expect(Date.now() - t0).toBeLessThan(2000) // the time of the first process, not a new one
+      await wait(100)
       expect(asked(tg)).toEqual([want(data, 'home', 'en')])
     })
-    test('a restart after the time ran out, the question not yet out: it comes once, with the ready line', async () => {
-      const w = await at(data, 'listen')
-      await w.say('reports')
-      writeState(w.at.home, { ...w.state(), story: { ...w.state().story!, last: Date.now() - 120_000 } })
-      const { tg } = restart(w)
-      await until(() => tg.seen.length > 0)
-      await wait(60)
-      expect(asked(tg)).toEqual([want(data, 'home', 'en', data.screens.listen.late!.en)])
-    })
-    test('the time ran out, Telegram took nothing, then a restart: still the ready line, once', async () => {
+    test('a restart after the time ran out in silence, Telegram took nothing: it comes once, with the ready line', async () => {
       const w = await at(data, 'listen', { over: { storyWaitMs: 40 } })
       w.tg.allowed = false
       await w.say('reports')
       await until(() => events(w).some(e => e === 'home send-failed'))
-      expect(w.state().story).toMatchObject({ over: true })
       const { tg } = restart(w)
       await until(() => tg.seen.length > 0)
       await wait(60)
@@ -757,34 +799,27 @@ describe.each(FILES)('%s', (_file, data) => {
       expect(ticks()).toEqual(['ft:S5:work'])
       expect(w.state().answers.S5).toEqual({ keys: ['work'] })
     })
-    test('`step: done` while «home» is open → his words, presses and the session\'s answer bring nothing of ours', async () => {
+    test('the session ends the questions while «home» is open → his words, presses and its answer bring nothing of ours', async () => {
       const w = await at(data, 'home', { lang: 'ru' })
-      const closed = { ...w.state(), step: 'done' }
+      const { answers } = w.state()
       expect(await w.say('найди уборку')).toEqual({ meta: { first_talk_step: 'home' } })
-      writeState(w.at.home, closed)
+      stop(w.at.home)
       const n = w.tg.seen.length
       w.talk.onAgentReply(OWNER)
+      expect(w.state().step).toBe('done') // at once: the mini-app reads it
       await wait(60)
       expect(await w.press('yes')).toBe(true)
       expect(await w.say('меню')).toBeNull()
-      expect([w.tg.seen.length, w.events, w.talk.active()]).toEqual([n, [], false])
-      expect(w.state()).toEqual(closed) // his answers stay
-      expect(events(w).at(-1)).toBe('home closed-by-session')
+      expect([w.tg.seen.length, w.events, w.talk.active(), w.state().answers]).toEqual([n, [], false, answers])
+      expect(events(w)).toContain('home closed-by-session')
     })
-    test('`step: done` in his story, or while a question is being sent: never written over', async () => {
+    test('the same in his story', async () => {
       const w = await at(data, 'listen', { over: { storyWaitMs: 60 } })
       await w.say('reports')
       const n = w.tg.seen.length
-      writeState(w.at.home, { ...w.state(), step: 'done' })
+      stop(w.at.home)
       await wait(120)
-      expect([w.tg.seen.length, w.state().step]).toEqual([n, 'done'])
-      const s = await at(data, 'home')
-      s.tg.slow.sendMessage = 60
-      const p = s.press('no')
-      await wait(20)
-      writeState(s.at.home, { ...s.state(), step: 'done' })
-      await p
-      expect([s.state().step, s.talk.active()]).toEqual(['done', false])
+      expect([w.tg.seen.length, w.state().step, w.events]).toEqual([n, 'done', []])
     })
   })
 

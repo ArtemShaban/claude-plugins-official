@@ -289,8 +289,6 @@ const firstTalk = createFirstTalk({
   // Like the secretary's wake: no chat_id / message_id / user_id — it is the plugin's event, not his message.
   notify: (content, meta) => mcp.notification({ method: 'notifications/claude/channel', params: { content, meta } }),
   log: safeStderr,
-  // Its own wait never overtakes a message of his that is still being fetched or transcribed.
-  behindHisMessages: job => serialize(`chat:${lockOwnerId(ACCESS_LOCK, readLockedAccess, OWNER_TG_ID)}`, job),
 })
 
 // No token: a new install waits for it with the MCP side already up (the bot is made after the Claude login, its token
@@ -1063,7 +1061,7 @@ const mcp = new Server(
       '',
       'A message whose tag has unsupported_kind="<kind>" (body "(<kind>)") is a Telegram message of that kind the plugin could not read; its content is not passed — tell the sender, in their language, that you could not read it and ask them to send it as text.',
       '',
-      'first_talk_step="<screen>" on a message: the plugin itself is leading the first conversation of a new person and its question <screen> is still open. Answer the message only; the plugin repeats its question after your reply. With first_talk="story" the message is their story (more of it may follow): one reply, no question; the plugin asks its next question after it. first_talk="done" (event="first_talk", or on the message with their own first task; first_talk_answers = the answers): the script is over, you go on. The state file names the script played (first-talk.json or first-talk-v6.json). All of it: skill user-onboarding.',
+      'first_talk_step="<screen>" on a message: the plugin itself is leading the first conversation of a new person and its question <screen> is still open. Answer the message only; the plugin repeats its question after your reply. With first_talk="story" the message is their story (more of it may follow): one reply with reply_to = their latest message of it, no question; the plugin asks its next question after that one is answered. first_talk="done" (event="first_talk", or on the message with their own first task; first_talk_answers = the answers): the script is over, you go on. The state file names the script played (first-talk.json or first-talk-v6.json). All of it: skill user-onboarding.',
       '',
       'A <channel> block with meta event="reaction" is not a chat message — it means the sender changed their emoji reaction on an earlier message (message_id identifies which one). reaction_added / reaction_removed list the emoji they added/removed (space-separated). Use this for lightweight signals, e.g. a 👍 reaction on a message you sent asking for approval. Do not reply to a reaction unless it warrants one — often the right response is to act on the signal silently.',
       '',
@@ -1636,7 +1634,7 @@ mcp.setRequestHandler(CallToolRequestSchema, async req => {
         const yesNoNote = yesNo ? (yesNoOn ? SUFFIX_ON : !yesNoHere ? SUFFIX_NOT_HERE : SUFFIX_OFF) : ''
         const doneNote = doneLabel != null ? (doneOn ? SUFFIX_DONE_ON : !doneHere ? SUFFIX_DONE_NOT_HERE : SUFFIX_DONE_OFF) : ''
         const autoDoneNote = autoDoneLabel != null ? suffixDoneAuto(autoDoneLabel) : ''
-        firstTalk.onAgentReply(chat_id) // a question of the first talk is open → it is asked once more after this answer; his story → the next one
+        firstTalk.onAgentReply(chat_id, reply_to) // a question of the first talk is open → it is asked once more after this answer; his story → the next one
         const choicesNote = choices != null ? (choicesOn ? SUFFIX_BUTTONS_ON : !choicesHere ? SUFFIX_BUTTONS_NOT_HERE : SUFFIX_BUTTONS_OFF) : ''
         return { content: [{ type: 'text', text: result + voiceNote + yesNoNote + doneNote + autoDoneNote + choicesNote }] }
       }
@@ -2764,6 +2762,7 @@ async function handleInbound(
   // one. Ordering across text/photo/voice within ONE chat is guaranteed by
   // enqueue order + the chain; different chats never wait on each other
   // (separate Map keys in voice-delivery.ts).
+  if (ctx.chat!.type === 'private') firstTalk.onArrival(chat_id, String(from.id), msgId)
   void serialize(`chat:${chat_id}`, async () => {
     let bodyText = text
     let imagePath: string | undefined
@@ -2812,25 +2811,6 @@ async function handleInbound(
     const emitDirect = (content: string, meta: Record<string, string>) =>
       mcp.notification({ method: 'notifications/claude/channel', params: { content, meta } })
     let lateCandidate: Omit<LateVoice, 'placeholderMs'> | undefined
-    // This message as the first talk reads it.
-    const talkMessage = (words: string, transcribed: boolean) => ({
-      chatId: chat_id,
-      fromId: String(from.id),
-      private: ctx.chat!.type === 'private',
-      msgId,
-      kind: attachment?.kind ?? (downloadImage ? 'photo' : unsupportedKind ? 'unreadable' : archiveKind ?? 'text'),
-      text: words,
-      transcribed,
-      forwarded: ctx.message?.forward_origin != null,
-      firstName: from.first_name,
-    })
-    // The first talk takes the late words for the question they were said to, while it still waits for them, and marks
-    // the late notification. The session gets them anyway: it waits for this voice.
-    const tellTalk = async (words: string): Promise<void> => {
-      if (!baseMeta.first_talk_step) return
-      const talk = await firstTalk.onLateVoice(talkMessage(words, true), baseMeta.first_talk_step)
-      if (talk && 'meta' in talk) Object.assign(baseMeta, talk.meta)
-    }
 
     // F4 fix (analysis/2026-09-17-voice-bridge-u3-verdict.md): every leg that
     // can hang (the voice envelope's own download, which has NO bound of its
@@ -2939,8 +2919,8 @@ async function handleInbound(
           author,
           download: voiceDownload.late,
           transcribe: voiceTranscribe,
-          onLate: (late, lateS) => tellTalk(late.text).then(() =>
-            emitDirect(withButtons(ctx.message, late.text), { ...baseMeta, ...late.meta, voice_late_s: String(lateS) })),
+          onLate: (late, lateS) =>
+            emitDirect(withButtons(ctx.message, late.text), { ...baseMeta, ...late.meta, voice_late_s: String(lateS) }),
           onLost: () =>
             emitDirect(withButtons(ctx.message, caption ?? '(voice message)'), { ...baseMeta, ...voiceAuthorMeta(author), voice_lost: '1' }),
         }
@@ -2960,7 +2940,17 @@ async function handleInbound(
     // The first talk (first-talk.ts): an answer to its open question moves the script and does not wake the session;
     // anything else wakes it as always, with the open screen named. null for everybody who already talks to the bot.
     if (firstTalk.active()) {
-      const talk = await firstTalk.onMessage(talkMessage(bodyText, voiceMeta.transcript_source === 'bridge'))
+      const talk = await firstTalk.onMessage({
+        chatId: chat_id,
+        fromId: String(from.id),
+        private: ctx.chat!.type === 'private',
+        msgId,
+        kind: attachment?.kind ?? (downloadImage ? 'photo' : unsupportedKind ? 'unreadable' : archiveKind ?? 'text'),
+        text: bodyText,
+        transcribed: voiceMeta.transcript_source === 'bridge',
+        forwarded: ctx.message?.forward_origin != null,
+        firstName: from.first_name,
+      })
       if (talk && 'consumed' in talk) return
       if (talk) Object.assign(baseMeta, talk.meta)
     }

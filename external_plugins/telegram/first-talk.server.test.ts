@@ -121,7 +121,7 @@ require('node-fetch').default = fake
     ...at, child, giveToken, rpc,
     allow: () => writeFileSync(allowed, ''),
     say: (extra: Record<string, unknown>, from: number = Number(OWNER)) => {
-      const n = id++
+      const n = id++ + (o.v6 ? 5000 : 0) // Telegram's ids grow over both sides: his message under a question has a higher one
       appendFileSync(updates, JSON.stringify({ update_id: n, message: { message_id: n, date: Math.floor(Date.now() / 1000), chat: { id: from, type: 'private' }, from: { id: from, is_bot: false, first_name: 'Maya' }, ...extra } }) + '\n')
       return String(n)
     },
@@ -301,14 +301,14 @@ describe('a new install without a token', () => {
     s.press('ft:S1:skip', 900)
     await until(() => s.sent().length === 2)
     const state = () => JSON.parse(readFileSync(join(s.data, 'state', 'onboarding', 'first-talk.json'), 'utf8'))
-    return { ...s, state, reply: () => s.rpc('tools/call', { name: 'reply', arguments: { chat_id: OWNER, text: 'Noted.' } }) }
+    return { ...s, state, reply: (reply_to?: string) => s.rpc('tools/call', { name: 'reply', arguments: { chat_id: OWNER, text: 'Noted.', ...(reply_to ? { reply_to } : {}) } }) }
   }
   const skip = { rows: [['skip']], buttons: { skip: { label: t('Skip') } } }
   const own = { messages: [t('Yours?')], typed: 'any', ...skip }
   const other = { messages: [t('Sometimes?')], typed: 'words', rows: [['other', 'skip']], buttons: { other: { label: t('Another'), type: t('Say') }, skip: { label: t('Skip') } } }
   const story = { messages: [t('Tell.')], typed: 'story', ...skip }
 
-  test('v6, a transcript that comes late answers work, fun, «home» and «surf» after «another», and the session gets it', async () => {
+  test('v6, a voice Telegram hands over late is the answer at once on work, fun, «home» and «surf» after «another»; the session gets its words later', async () => {
     const s = await walk({ work: own, fun: own, home: other, surf: other }, { voice: 'I rent out bikes' })
     let messageId = 901
     for (const [i, step] of ['work', 'fun', 'home', 'surf'].entries()) {
@@ -320,10 +320,12 @@ describe('a new install without a token', () => {
       const id = s.say({ voice: { file_id: `late${i}`, file_unique_id: `u${i}`, duration: 1 } })
       await until(() => s.wakes().length === 2 * i + 1, 8000)
       expect(s.wakes().at(-1).meta).toMatchObject({ message_id: id, voice_pending: '1', first_talk_step: step })
-      expect(s.state().step).toBe(step)
+      expect(s.state().answers[step]).toEqual({ msg: Number(id) })
+      const after = s.state().step
+      expect(after).not.toBe(step)
       await until(() => s.wakes().length === 2 * i + 2, 10000)
       expect(s.wakes().at(-1)).toMatchObject({ content: 'I rent out bikes', meta: { message_id: id, voice_late_s: expect.any(String) } })
-      await until(() => s.state().answers[step]?.msg === Number(id))
+      expect(s.state().step).toBe(after)
       messageId += 1
     }
     await until(() => s.sent().length === 6)
@@ -338,22 +340,27 @@ describe('a new install without a token', () => {
     expect(s.wakes()[0].meta).toMatchObject({ first_talk_step: 'S5', first_talk: 'story' })
     await s.reply()
     await until(() => s.state().step === 'work' && s.state().open, 8000)
+    s.say({ rich_message: { blocks: [] } }) // nothing to read in it: no answer
+    await until(() => s.wakes().length === 2, 8000)
+    expect(s.wakes()[1].meta).toMatchObject({ unsupported_kind: 'rich_message', first_talk_step: 'work' })
+    expect(s.state().answers.work).toBeUndefined()
     const work = s.say(rich('I rent out bikes'))
     await until(() => s.state().answers.work?.msg === Number(work) && s.state().step === 'fun' && s.state().open)
     const fun = s.say(rich('chess'))
     await until(() => s.state().answers.fun?.msg === Number(fun) && s.state().step === 'listen' && s.state().open)
-    expect(s.wakes().length).toBe(1) // answers on work and fun wake nobody
-    s.say({ forward_origin: { type: 'hidden_user', sender_user_name: 'x', date: 1 }, ...rich('a report') })
-    await until(() => s.wakes().length === 2, 8000)
-    expect(s.wakes()[1].meta).toMatchObject({ first_talk_step: 'listen', first_talk: 'story', forward_origin: 'forward_hidden_user' })
+    expect(s.wakes().length).toBe(2) // answers on work and fun wake nobody
+    const report = s.say({ forward_origin: { type: 'hidden_user', sender_user_name: 'x', date: 1 }, ...rich('a report') })
+    await until(() => s.wakes().length === 3, 8000)
+    expect(s.wakes()[2].meta).toMatchObject({ first_talk_step: 'listen', first_talk: 'story', forward_origin: 'forward_hidden_user' })
     const questions = () => s.sent().filter(c => c.text === 'Pick.').length
-    s.say({ photo: [{ file_id: 'slow1', file_unique_id: 's1', width: 1, height: 1 }], caption: 'the second half' })
+    const photo = s.say({ photo: [{ file_id: 'slow1', file_unique_id: 's1', width: 1, height: 1 }], caption: 'the second half' })
     await new Promise(r => setTimeout(r, 300))
-    await s.reply() // the answer to the first half, the photo still being fetched
-    await until(() => s.wakes().length === 3, 10000)
-    await new Promise(r => setTimeout(r, 800))
+    await s.reply(report) // the answer to the first half, the photo still being fetched
+    await until(() => s.wakes().length === 4, 10000)
+    await s.reply(report) // the first half again, the photo is here now
+    await new Promise(r => setTimeout(r, 3500))
     expect(questions()).toBe(0)
-    await s.reply()
+    await s.reply(photo)
     await until(() => questions() === 1, 8000)
   }, 60000)
 

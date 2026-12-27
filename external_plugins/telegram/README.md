@@ -173,26 +173,30 @@ for an answer the script understands; it gets one hand-over at the end.
   (`script` in the state). What it may hold beyond the first: `**bold**`; `typed: "any"` (his words are the answer, whatever
   they are; the same on a `words` screen after a button with `type`) and `typed: "story"`; `ack` (on a button, or on a screen
   for his own words) — the first line of the next question; `when` on a screen or a button (`TalkWhen` in `first-talk.ts`) —
-  buttons with it stand in pairs. On a `words` or `any` screen of it, a button's label with «?» is a question, not the
-  button; «ок» typed where the one button is «next» is that button; a readable rich message is typed text; the words of a
-  voice Telegram hands over late still answer their question while it is open (the session gets them too).
+  buttons with it stand in pairs. A readable rich message is typed text there. After «another, I will tell» everything but
+  a pause word and a greeting is his answer, a button's label too. A voice that could not be written down is the answer on
+  an `any` screen and after that press, by its id; the session gets it as always. A `closing` is sent like a question:
+  Telegram does not take it → tried again, and the hand-over waits for it.
 - **His story:** on a `story` screen his text, voice, photo, file or forward wakes the session with `first_talk="story"`,
-  and so does all he sends until the next question. The bot shows «typing»; the next question comes 3 s after the session
-  has sent a `reply` for every message of the story (and one more if it still had a question of his), and never ahead of a
-  message the plugin is still fetching. Fewer replies (one recap for several) → at 45 s from his last message; no reply
-  at all → then too, opened by the screen's `late` line, and the reply that comes after repeats nothing. The wait is in
-  the state (`story`), so a restart keeps it.
-- **The session ends the questions itself:** it writes `step: done` into the state (keeping the rest, by replacing the
-  file); nothing more is sent and no hand-over comes. The plugin writes the state in place, never over that mark.
+  and so does all he sends until the next question. The bot shows «typing». A `reply` answers the message in its `reply_to`
+  and all before it; without `reply_to`, all the session has been given. 3 s after his latest message is answered the next
+  question comes; no answer within 45 s of that message (a photo or voice still being fetched counts from its arrival) → the
+  question all the same, opened by the screen's `late` line. The time is in the state (`story`), so a restart keeps it.
+  A pause word stops it until he writes again.
+- **Written before the question:** a message with an id lower than the open question's answers nothing. The session gets it
+  with `first_talk="story"`, the question stays and is not repeated.
+- **The session ends the questions itself:** it puts an empty file `first-talk.stop` beside the state. The plugin looks for it
+  before each thing it does and at each `reply`: it closes the state (`step: done`, his answers kept), removes the file and
+  sends nothing more, the hand-over neither. Only the plugin writes the state.
 - **To the session:** `first_talk_step="<screen>"` on a message the script could not take (a question, a task, a photo, a
   long text) — after the agent's `reply` the open question is asked once more; `first_talk="done"` — the hand-over: an event
   (`event="first_talk"`), or, when he named his own task, the attributes `first_talk_answers` and `first_talk_state` on
-  that very message. A closing Telegram did not take is marked there: `… , its closing did NOT reach him`.
-- **State:** sam-data `state/onboarding/first-talk.json` (step, keys, message ids, the marks of a story wait; no texts). To play it again on a test
-  install: write `{"version":1,"step":"S1"}` there and reconnect the plugin. To switch it off everywhere: remove the data file.
+  that very message.
+- **State:** sam-data `state/onboarding/first-talk.json` (step, keys, message ids, the time a story waits for; no texts). To play it again on a test
+  install: write `{"version":1,"step":"S1"}` there, remove `first-talk.stop` if it is there and reconnect the plugin. To switch it off everywhere: remove the data file.
 - **Log:** `~/.local/state/sam/first-talk.log` — time, step, event, ms, error class. The greeting: `probe-start`, `allowed`, `sent`,
-  `avatar-nudge`, `picture`. The second script: `script:first-talk-v6.json` at the start, `story`, `story-answered` and
-  `story-late` with ms, `closed-by-session`, `v6-broken`.
+  `avatar-nudge`, `picture`. The second script: `script:first-talk-v6.json` at the start, `story`, `story-answered`,
+  `story-late`, `closed-by-session`, `v6-broken`.
 - **See all screens in seconds, no bot:** `bun first-talk.replay.ts <core>/.claude/skills/user-onboarding [en|ru|id] [--json] [--v6]`
   (`--v6` — the seven walks of the second script).
 - **Tests on the real texts:** `FIRST_TALK_SKILL=<core>/.claude/skills/user-onboarding bun test first-talk` (skipped without it).

@@ -15,14 +15,14 @@
  *
  * State: sam-data state/onboarding/first-talk.json — step, chosen keys, message ids; never his texts (they are in the
  * chat archive under those ids). A restart goes on from it, a story still waiting for the session's answer included.
- * Test reset: write {"version":1,"step":"S1"} there.
- * The session may end the questions itself: it writes `step: done` there (by replacing the file), and nothing more is
- * sent; the plugin writes its file in place, so it never lands over that one.
+ * Test reset: write {"version":1,"step":"S1"} there and remove first-talk.stop, if it is there.
+ * Only the plugin writes that file. The session ends the questions by putting an empty first-talk.stop beside it: the
+ * plugin closes the state, removes the mark and sends nothing more.
  * Log: ~/.local/state/sam/first-talk.log (the folder the host's client-logs collects) — time, step, event, ms, error class; no texts, names or places.
  * Never throws into the channel: a broken data file or state = off + one log line, the agent leads as before.
  */
 import { spawnSync } from 'child_process'
-import { closeSync, existsSync, mkdirSync, openSync, readFileSync, readdirSync, realpathSync, statSync, writeFileSync, writeSync } from 'fs'
+import { existsSync, mkdirSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from 'fs'
 import { basename, dirname, join } from 'path'
 import { GrammyError, InputFile, type Api } from 'grammy'
 import type { InlineKeyboardMarkup, ReplyKeyboardMarkup } from 'grammy/types'
@@ -161,22 +161,23 @@ export type TalkState = {
   telling?: boolean // he pressed «another, I'll tell you»: his next words are the answer, whatever they are
   answers: Record<string, TalkAnswer>
   messages: Record<string, number[]>
-  /** His story is with the session and the next question is not out yet. Kept here for a restart; never his words. */
+  /** He is telling his story, the next question waits for the session's answer. Kept for a restart; never his words. */
   story?: TalkStory
   done_at?: string
 }
 export type TalkStory = {
   step: string // the screen it was told on
-  at: number // when it began
-  last: number // his latest message of it
-  parts: number // messages the session has to answer before the talk goes on
-  replies: number
-  over?: true // the wait has ended; the next question is being sent
+  last: number // his latest message of it the session has
+  until: number | null // the next question goes out then; null = he said «pause»
+  heard?: true // the session has answered it, up to `last`
 }
 
 export function statePathOf(home: string): string {
   return join(samDataDir(home), 'state', 'onboarding', 'first-talk.json')
 }
+
+/** Put there by the session: the questions are over (skill user-onboarding, script-v6.md). */
+export const stopPathOf = (home: string): string => statePathOf(home).replace(/json$/, 'stop')
 
 function freshState(now: Date): TalkState {
   return { version: 1, created: now.toISOString(), step: '', part: 0, open: false, asked_again: false, answers: {}, messages: {} }
@@ -304,9 +305,6 @@ const PLACE_MAX = 200
 /** What a person can tell a story with; a sticker or a location is none. */
 const STORY_KINDS = ['text', 'voice', 'photo', 'document', 'audio', 'video', 'video_note']
 
-/** «ок» typed where the one button is «next» is that button (second script only). No other greeting is. */
-const OK_WORDS = ['ок', 'ok', 'окей', 'okay', 'oke']
-
 // ── the script ───────────────────────────────────────────────────────────
 
 export type TalkMessage = {
@@ -339,11 +337,6 @@ export type FirstTalkDeps = {
   retryBaseMs?: number
   pictureLimitMs?: number
   storyWaitMs?: number
-  /** Between reading the state file and writing it: where the session's own write can fall. */
-  beforeStateWrite?: () => void
-  /** Runs `job` after every message of the owner the channel has already received is handled: a photo or a voice may
-   * still be on its way here when a wait ends. */
-  behindHisMessages?: (job: () => Promise<void>) => Promise<unknown>
 }
 
 const PROBE_FAST_FOR_MS = 10 * 60_000
@@ -358,14 +351,14 @@ type Entities = { type: 'bold'; offset: number; length: number }[]
 type Body = { body: string; entities?: Entities }
 
 /** `**bold**` → the text without the marks and where the bold stands; `from` = the length of what goes before it. */
-function boldOf(text: string, from: number): { plain: string; entities: Entities } {
+function boldOf(text: string, from: number): Body {
   const entities: Entities = []
   let plain = ''
   for (const [i, part] of text.split(/\*\*([^*]+)\*\*/).entries()) {
     if (i % 2) entities.push({ type: 'bold', offset: from + plain.length, length: part.length })
     plain += part
   }
-  return { plain, entities }
+  return { body: plain, ...(entities.length ? { entities } : {}) }
 }
 
 export type FirstTalk = ReturnType<typeof createFirstTalk>
@@ -397,15 +390,15 @@ export function createFirstTalk(d: FirstTalkDeps) {
   let wakeProbe: (() => void) | undefined
   const pressedOn = new Map<number, string>() // message id → the button marked on it, this process only (joinPicture)
   let ack: string | undefined // the first line of the next question, this process only
-  let askedAt = 0 // when a message of his last went to the session without a reply since; 0 = none
-  let owed = false // the talk went on without the answer to a story: the next reply is that answer, late
+  let asked = 0 // his message the open question waits behind: an answer to an earlier one repeats nothing (second script)
+  let coming = 0 // his newest message, while the channel is still fetching it
   let storyTimer: ReturnType<typeof setTimeout> | undefined
   let typingTimer: ReturnType<typeof setInterval> | undefined
 
   // Everything that reads or moves the script runs one at a time, in order.
   let chain: Promise<unknown> = Promise.resolve()
   function inOrder<T>(job: () => Promise<T>): Promise<T> {
-    const p = chain.then(job)
+    const p = chain.then(() => { stopped(); return job() })
     chain = p.catch(() => {})
     return p
   }
@@ -413,69 +406,28 @@ export function createFirstTalk(d: FirstTalkDeps) {
   const lang = (): UiLang => uiLangOf(d.home)
   const screen = (): TalkScreen => data.screens[state.step]
 
-  /** `done` that is not ours: the session's mark carries no `done_at` of ours. */
-  const closedByOther = (s: Partial<TalkState>): boolean => s.step === 'done' && !(state.done_at && s.done_at === state.done_at)
-
-  /** The session ends the questions by replacing the file, so a write of ours goes into the file that was read, in place:
-   * one that raced the session lands in the replaced file, never over its mark. Padded to the old length — a reader sees
-   * no tail. `over` = write into the session's finished file too. */
-  function put(next: object, over = false): void {
-    const text = Buffer.from(JSON.stringify(next, null, 1) + '\n')
-    mkdirSync(dirname(statePath), { recursive: true, mode: 0o700 })
-    let fd: number
-    try {
-      fd = openSync(statePath, 'r+')
-    } catch (err) {
-      if ((err as NodeJS.ErrnoException).code !== 'ENOENT') throw err
-      writeFileSync(statePath, text, { mode: 0o600, flag: 'wx' })
-      return
-    }
-    try {
-      const old = readFileSync(fd)
-      let found: Partial<TalkState> = {}
-      try { found = JSON.parse(old.toString('utf8')) as Partial<TalkState> } catch {}
-      d.beforeStateWrite?.()
-      if (!over && closedByOther(found)) return
-      const all = text.length < old.length ? Buffer.concat([text, Buffer.alloc(old.length - text.length, ' ')]) : text
-      writeSync(fd, all, 0, all.length, 0)
-    } finally {
-      closeSync(fd)
-    }
-  }
-
-  /** The session ended the questions: it wrote `step: done` into the state. Looked at before each thing done here. */
-  function closedBySession(): boolean {
-    if (!on) return true
-    let found: Partial<TalkState>
-    try {
-      found = JSON.parse(readFileSync(statePath, 'utf8')) as Partial<TalkState>
-    } catch {
-      return false
-    }
-    if (!closedByOther(found)) return false
-    on = false
-    endStory()
-    clearTimeout(repeatTimer)
-    clearTimeout(retryTimer)
-    // The session wrote the file as it had read it: an answer taken since then goes back in.
-    const answers = { ...found.answers, ...state.answers }
-    if (JSON.stringify(answers) !== JSON.stringify(found.answers ?? {})) {
-      try { put({ ...found, answers }, true) } catch (err) { line(state.step, 'state-write-failed', undefined, err) }
-    }
-    line(state.step, 'closed-by-session')
-    return true
-  }
-
-  /** false → the session has ended the questions: nothing more is done here. */
   function save(): boolean {
-    if (closedBySession()) return false
+    const tmp = `${statePath}.${process.pid}.tmp`
     try {
-      put(state)
+      mkdirSync(dirname(statePath), { recursive: true, mode: 0o700 })
+      writeFileSync(tmp, JSON.stringify(state, null, 1) + '\n', { mode: 0o600 })
+      renameSync(tmp, statePath)
+      return true
     } catch (err) {
       line(state.step, 'state-write-failed', undefined, err)
-      return true
+      return false
     }
-    return !closedBySession()
+  }
+
+  /** The session has ended the questions → the talk is closed here, without a hand-over. Looked at before each thing done. */
+  function stopped(): boolean {
+    if (!on || !existsSync(stopPathOf(d.home))) return !on
+    line(state.step, 'closed-by-session')
+    clearTimeout(retryTimer)
+    delete state.story
+    arm()
+    if (close()) rmSync(stopPathOf(d.home), { force: true }) // not written → the mark stays for the next start
+    return true
   }
 
   /** The file of this talk. A begun one keeps its own; a new one takes the second script when it is for this owner. That
@@ -522,11 +474,10 @@ export function createFirstTalk(d: FirstTalkDeps) {
 
   // ── sending ──
 
-  /** Retries a lost connection, a 5xx and a 429; every other refusal is thrown at once. Nothing is sent, the first try
-   * or a retry, once the session has ended the questions. */
+  /** Retries a lost connection, a 5xx and a 429; every other refusal is thrown at once. */
   async function send<T>(call: () => Promise<T>): Promise<T> {
     for (let i = 0; ; i++) {
-      if (closedBySession()) throw new Error('closed by the session')
+      if (stopped()) throw new Error('the session ended the questions')
       try {
         return await call()
       } catch (err) {
@@ -602,8 +553,8 @@ export function createFirstTalk(d: FirstTalkDeps) {
       bar += `${label[lang()]}\n`
     }
     const t = boldOf(`${first ? `${first}\n` : ''}${withName(text)}`, bar.length)
-    entities.push(...t.entities)
-    return { body: bar + t.plain, ...(entities.length ? { entities } : {}) }
+    entities.push(...(t.entities ?? []))
+    return { body: bar + t.body, ...(entities.length ? { entities } : {}) }
   }
 
   async function sendOne(owner: string, s: TalkScreen, { body, entities }: Body, withButtons: boolean): Promise<number> {
@@ -687,7 +638,6 @@ export function createFirstTalk(d: FirstTalkDeps) {
   function next(): void {
     const i = data.order.indexOf(state.step)
     state.step = data.order[i + 1] ?? 'done'
-    if (state.step === 'done') state.done_at = new Date(now()).toISOString() // our own `done`, not the session's
     state.part = 0
     state.open = false
     state.asked_again = false
@@ -700,30 +650,41 @@ export function createFirstTalk(d: FirstTalkDeps) {
   /** Sends on until a question is open or the script is over. A failure keeps the place; the retry goes on from there. */
   async function run(): Promise<void> {
     const owner = d.ownerId()
-    if (!on || !owner || state.open || (state.story && !state.story.over)) return
+    if (!on || !owner || state.open) return
+    if (state.story && !(state.story.until !== null && now() >= state.story.until)) return arm()
     clearTimeout(retryTimer)
+    clearInterval(typingTimer)
     try {
       while (state.step !== 'done') {
         const s = screen()
+        const closing = s.buttons?.[state.answers[state.step]?.key ?? '']?.closing
+        if (closing) { // pressed (choose); his answer is kept, the words that follow it are out only now
+          ;(state.messages[state.step] ??= []).push(await sendOne(owner, s, boldOf(closing[lang()], 0), false))
+          return await finish()
+        }
         if (!holds(s.when)) {
           next()
           continue
         }
         while (state.part < s.messages.length) {
-          if (closedBySession()) return
           const last = state.part === s.messages.length - 1
           const t0 = now()
-          // A story nobody answered in time: the ready line says it was heard.
-          const first = state.story?.replies === 0 ? data.screens[state.story.step].late?.[lang()] : ack
+          // His latest message, one still being fetched too, got no answer in time: the ready line says it was heard.
+          const { story } = state
+          const late = story && (!story.heard || coming) ? story : undefined
+          const first = story ? late && data.screens[late.step].late?.[lang()] : ack
           const text = bodyOf(s, s.messages[state.part][lang()], s.rows ? first : undefined)
           const id = await sendOne(owner, s, text, last && s.rows != null)
+          if (!on) return // the session ended the questions while it was on its way
+          if (late) line(late.step, 'story-late')
           ack = undefined
-          delete state.story // the next question is out: the wait is over for good
+          delete state.story
+          arm()
           ;(state.messages[state.step] ??= []).push(id)
           state.part += 1
           if (last && s.rows) state.open = true
           line(state.step, 'sent', now() - t0)
-          if (!save()) return
+          save()
           if (state.part === 1) {
             const step = state.step
             const picture = pictureOf(s)
@@ -736,11 +697,11 @@ export function createFirstTalk(d: FirstTalkDeps) {
         if (state.open) return
         next()
       }
-      if (on) await finish()
+      await finish()
     } catch (err) {
       if (!on) return
       line(state.step, 'send-failed', undefined, err)
-      if (!save()) return
+      save()
       if (!greeted()) throw err
       if (!notAllowedYet(err)) retryTimer = setTimeout(() => void inOrder(run).catch(() => {}), 30_000)
     }
@@ -768,7 +729,7 @@ export function createFirstTalk(d: FirstTalkDeps) {
 
   /** «S1: his own words «Аня» (msg 12) | … | S5: home, work | S6: cleaner «…», needs whatsapp» — the one format of the
    * hand-over. No `;`: it may ride in a meta value (safeName, text-clip.ts). */
-  function answersLine(unsent?: string): string {
+  function answersLine(): string {
     const out: string[] = []
     const show = (msg?: number) => {
       const w = safeAttr(clipUtf16(wordsOf(msg), PLACE_MAX))
@@ -786,29 +747,27 @@ export function createFirstTalk(d: FirstTalkDeps) {
       else {
         const b = a.key ? s.buttons?.[a.key] : undefined
         const label = b && b.label !== 'telegram-name' ? ` «${b.label[lang()]}»` : ''
-        out.push(`${step}: ${a.key}${label}${b?.needs ? `, needs ${b.needs}` : ''}${step === unsent ? ', its closing did NOT reach him' : ''}`)
+        out.push(`${step}: ${a.key}${label}${b?.needs ? `, needs ${b.needs}` : ''}`)
       }
     }
     return out.join(' | ')
   }
 
-  /** false → the session ended the questions first: no hand-over of ours. */
   function close(): boolean {
     state.step = 'done'
     state.open = false
-    state.done_at ??= new Date(now()).toISOString()
-    delete state.story
-    clearTimeout(repeatTimer)
-    if (!save()) return false
+    state.done_at = new Date(now()).toISOString()
     on = false
+    clearTimeout(repeatTimer)
+    const saved = save()
     line('done', 'done')
-    return true
+    return saved
   }
 
-  /** `unsent` = the screen whose closing words Telegram did not take. */
-  async function finish(unsent?: string): Promise<void> {
-    const answers = answersLine(unsent)
-    if (!close()) return
+  async function finish(): Promise<void> {
+    if (stopped()) return
+    const answers = answersLine()
+    close()
     try {
       await d.notify(`First talk done. ${answers}. State: ${statePath}`, { event: 'first_talk', first_talk: 'done', ts: state.done_at! })
     } catch (err) {
@@ -828,65 +787,35 @@ export function createFirstTalk(d: FirstTalkDeps) {
 
   // ── his story ──
 
-  function endStory(): void {
+  /** «Typing» and the next question at `until`; no story, or a paused one → neither. */
+  function arm(): void {
     clearTimeout(storyTimer)
     clearInterval(typingTimer)
+    const until = state.story?.until
+    if (until == null) return
+    const typing = () => void d.api.sendChatAction(d.ownerId()!, 'typing', undefined, AbortSignal.timeout(TYPING_EVERY_MS) as never).catch(() => {})
+    typing()
+    typingTimer = setInterval(typing, TYPING_EVERY_MS)
+    storyTimer = setTimeout(() => void inOrder(run).catch(() => {}), Math.max(0, until - now()))
   }
 
-  function typing(): void {
-    if (closedBySession()) return
-    void d.api.sendChatAction(d.ownerId()!, 'typing', undefined, AbortSignal.timeout(TYPING_EVERY_MS) as never).catch(() => {})
-  }
+  const storyWait = d.storyWaitMs ?? STORY_WAIT_MS
 
-  /** The wait of the story in the state: the next question comes 3 s after the session has answered every message of it,
-   * or at STORY_WAIT_MS from the last one. Armed again after a restart. */
-  function hold(): void {
-    const s = state.story
-    if (!s || s.over) return
-    endStory()
-    const answeredAll = s.replies >= s.parts
-    if (!answeredAll) {
-      typing()
-      typingTimer = setInterval(typing, TYPING_EVERY_MS)
-    }
-    const parts = s.parts
-    const wait = answeredAll ? (d.repeatAfterMs ?? 3000) : Math.max(0, s.last + (d.storyWaitMs ?? STORY_WAIT_MS) - now())
-    storyTimer = setTimeout(() => {
-      const behind = d.behindHisMessages ?? (job => job())
-      void behind(() => inOrder(async () => {
-        // More of the story came in meanwhile → it holds its own wait.
-        if (state.story !== s || s.parts !== parts || s.over || closedBySession()) return
-        if (!s.replies) {
-          owed = true
-          line(s.step, 'story-late', now() - s.at)
-        }
-        s.over = true
-        endStory()
-        if (save()) await run()
-      })).catch(() => {})
-    }, wait)
-  }
-
-  /** This message of his is a story, or more of one, for the session; the talk waits (hold). */
-  function toldStory(msg?: number): { meta: Record<string, string> } {
-    let s = state.story
-    if (!s) {
-      const step = state.step
-      // A question of his the session still has: its next reply is that one's, not the story's.
-      const busy = now() - askedAt < (d.storyWaitMs ?? STORY_WAIT_MS)
-      s = { step, at: now(), last: now(), parts: busy ? 1 : 0, replies: 0 }
-      askedAt = 0
+  /** This message of his is a story, or more of one, for the session. */
+  function toldStory(msg?: number): Heard {
+    if (!state.story) {
+      const { step } = state
       line(step, 'story')
       state.answers[step] = { ...(state.answers[step]?.keys ? { keys: state.answers[step].keys } : {}), msg }
       next()
-      state.story = s
+      state.story = { step, last: 0, until: null }
     }
-    s.parts += 1
-    s.last = now()
-    delete s.over
-    owed = false // one recap covers all he has not heard back yet
-    clearTimeout(repeatTimer)
-    if (save()) hold()
+    const s = state.story!
+    s.last = msg ?? s.last
+    s.until ??= now() + storyWait
+    delete s.heard
+    save()
+    arm()
     return { meta: { first_talk_step: s.step, first_talk: 'story' } }
   }
 
@@ -896,7 +825,7 @@ export function createFirstTalk(d: FirstTalkDeps) {
     state.answers[state.step] = { ...(state.answers[state.step]?.keys && a.msg != null ? { keys: state.answers[state.step].keys } : {}), ...a }
     const field = s.keyboard != null
     next()
-    if (!save()) return
+    save()
     if (field) await dropFieldKeyboard(d.ownerId()!)
     await run()
   }
@@ -910,7 +839,7 @@ export function createFirstTalk(d: FirstTalkDeps) {
       save()
       line(state.step, 'repeat')
     } catch (err) {
-      if (on) line(state.step, 'send-failed', undefined, err)
+      line(state.step, 'send-failed', undefined, err)
     }
   }
 
@@ -952,18 +881,18 @@ export function createFirstTalk(d: FirstTalkDeps) {
     if (step === data.order[0] && key === 'tg') name = telegramName
     if (b.closing) {
       state.answers[step] = { key }
-      if (!save()) return // saved before the send: a session that ends the questions meanwhile reads it
-      let unsent: string | undefined
+      if (data.version === 2) { // sent like every message (run): not taken → kept and tried again, the hand-over waits
+        state.open = false
+        save()
+        return run()
+      }
       try {
-        const { plain, entities } = boldOf(b.closing[lang()], 0)
-        const m = await send(() => d.api.sendMessage(d.ownerId()!, plain, ...(entities.length ? [{ entities }] : [])))
+        const m = await send(() => d.api.sendMessage(d.ownerId()!, b.closing![lang()]))
         ;(state.messages[step] ??= []).push(m.message_id)
       } catch (err) {
-        if (!on) return
         line(step, 'send-failed', undefined, err)
-        unsent = step
       }
-      return finish(unsent)
+      return finish()
     }
     return answered({ key })
   }
@@ -1028,6 +957,7 @@ export function createFirstTalk(d: FirstTalkDeps) {
 
   /** One message of his, in its turn (inOrder). */
   async function hear(m: TalkMessage): Promise<Heard> {
+    if (coming === m.msgId) coming = 0
     const body = m.text.trim()
     // The second script reads a readable rich message as typed text.
     const kind = data.version === 2 && m.kind === 'rich_message' ? 'text' : m.kind
@@ -1043,46 +973,41 @@ export function createFirstTalk(d: FirstTalkDeps) {
       return toAgent()
     }
     if (isStart) return { consumed: true as const }
-    if (state.story && !state.story.over) {
-      const stop = words && isOneOf(body, data.words.pause)
-      // «thanks» after the session's answer is no more of the story.
-      if (!stop && state.story.replies > 0 && words && isNotAnAnswer(body, data.words)) return { consumed: true as const }
-      const r = toldStory(m.msgId)
-      if (stop) {
-        endStory()
-        owed = state.story!.replies === 0
-        delete state.story
-        state.paused = true
+    const { story } = state
+    if (story) {
+      if (words && isOneOf(body, data.words.pause)) {
+        story.until = null
         save()
+        arm()
+        return { meta: { first_talk_step: story.step } }
       }
-      return r
-    }
-    if (!state.open) {
-      const { paused } = state
-      // «pause» again: the question stays put off.
-      if (paused && words && isOneOf(body, data.words.pause)) {
-        const r = toAgent()
-        repeatWanted = false
-        return r
+      if (words && isNotAnAnswer(body, data.words)) { // «thanks» is no story; after the session's answer or a pause: go on now
+        if (story.heard || story.until === null) story.until = now()
+        await run()
+        return { consumed: true as const }
       }
-      delete state.paused
-      await run()
-      // After a pause in his story: «go on» asked for this very question; anything else was written before it.
-      if (paused && on && state.open) return words && isNotAnAnswer(body, data.words) ? { consumed: true as const } : toAgent()
+      return toldStory(m.msgId)
     }
+    if (!state.open) await run()
     if (!on || !state.open) return on ? toAgent() : null
 
+    // Written before this question came: more of what he was saying, no answer to it (second script).
+    if (data.version === 2 && m.msgId != null && m.msgId < state.messages[state.step][0] && !(words && isOneOf(body, data.words.pause))) {
+      return words && isNotAnAnswer(body, data.words) ? { consumed: true as const } : { meta: { first_talk_step: state.step, first_talk: 'story' } }
+    }
     const s = screen()
     if (kind === 'location' && !m.forwarded && s.typed === 'place') return own(m.msgId, body)
     const isStory = s.typed === 'story' && STORY_KINDS.includes(kind)
-    if (!words) return isStory ? toldStory(m.msgId) : toAgent()
+    if (!words) {
+      if (isStory) return toldStory(m.msgId)
+      if (kind !== 'voice' || m.forwarded || !(s.typed === 'any' || state.telling)) return toAgent()
+      // A voice the channel could not write down is his answer all the same; its words are for the session.
+      const { step } = state
+      await own(m.msgId)
+      return { meta: { first_talk_step: step } }
+    }
     const said1 = Object.keys(s.buttons ?? {}).find(k => shown(k, s) && norm(labelOf(k, s)!) === norm(body))
-    // «Sometimes?» is a question, not the button «Sometimes» (second script).
-    const question = data.version === 2 && said1 !== undefined && body.includes('?') && !labelOf(said1, s)!.includes('?')
-    const noAnswer = isNotAnAnswer(body, data.words)
-    // After «another, I'll tell you» his words are the answer, a button's label too.
-    const telling = state.telling === true && (!noAnswer || question)
-    if (said1 && !s.buttons![said1].location && !question && !telling) {
+    if (said1 && !s.buttons![said1].location && !state.telling) {
       await choose(said1)
       return { consumed: true as const }
     }
@@ -1098,14 +1023,10 @@ export function createFirstTalk(d: FirstTalkDeps) {
     }
     // A task («закажи такси») is no place and no yes or no: the agent takes it, the question waits.
     const answer = !body.includes('?') && body.length <= PLACE_MAX && !startsWithOneOf(body, data.words.task_starts)
-    if (telling || (s.typed === 'any' && (!noAnswer || question))) return own(m.msgId, body)
-    if (question) return toAgent()
-    if (!noAnswer && isStory) return toldStory(m.msgId)
-    const only = s.typed ? [] : s.rows!.flat()
-    if (data.version === 2 && only.length === 1 && isOneOf(body, OK_WORDS)) {
-      await choose(only[0])
-      return { consumed: true as const }
-    }
+    const noAnswer = isNotAnAnswer(body, data.words)
+    // After «another, I'll tell you» even a button's label is his words.
+    if (state.telling ? !noAnswer || said1 : s.typed === 'any' && !noAnswer) return own(m.msgId, body)
+    if (isStory && !noAnswer) return toldStory(m.msgId)
     if (s.typed === 'words' && answer && !(paused && noAnswer)) return own(m.msgId, body)
     if (noAnswer) {
       if (!state.asked_again) {
@@ -1135,30 +1056,23 @@ export function createFirstTalk(d: FirstTalkDeps) {
       const step = state.step
       const answers = answersLine()
       line(step, 'own-task')
-      if (!close()) return null
+      close()
       return { meta: { first_talk: 'done', first_talk_answers: safeAttr(answers) ?? '', first_talk_state: statePath } }
     }
     return toAgent()
 
-    async function own(msg: number | undefined, text: string): Promise<{ consumed: true }> {
-      if (msg != null) said.set(msg, text)
+    async function own(msg: number | undefined, text?: string): Promise<{ consumed: true }> {
+      if (msg != null && text) said.set(msg, text)
       line(state.step, 'answer')
       await answered({ msg })
       return { consumed: true as const }
     }
     function toAgent(): { meta: Record<string, string> } {
       repeatWanted = true
-      askedAt = now()
+      asked = data.version === 2 ? m.msgId ?? 0 : 0
       line(state.step, 'to-agent')
       return { meta: { first_talk_step: state.step } }
     }
-  }
-
-  function inTurn(job: () => Promise<Heard>): Promise<Heard> {
-    return inOrder(job).catch(err => {
-      line(state.step, 'message-failed', undefined, err)
-      return null
-    })
   }
 
   return {
@@ -1175,9 +1089,7 @@ export function createFirstTalk(d: FirstTalkDeps) {
         await inOrder(async () => {
           const a = state.answers[data.order[0]]
           name = a?.key === 'tg' ? telegramName : a?.msg != null ? nameFrom(wordsOf(a.msg) ?? '', data.words) ?? undefined : undefined
-          if (state.paused) return // paused in his story: the question waits for his next message
           await run()
-          hold() // a story still waiting for the session's answer
         })
       })().catch(err => line(state.step, 'begin-failed', undefined, err))
     },
@@ -1191,46 +1103,47 @@ export function createFirstTalk(d: FirstTalkDeps) {
       if (!mine) return true
       await inOrder(async () => {
         // A press of an answered question changes nothing.
-        if (!closedBySession() && state.open && step === state.step && data.screens[step].buttons?.[key]) await choose(key, p.messageId)
+        if (on && state.open && step === state.step && data.screens[step].buttons?.[key]) await choose(key, p.messageId)
       }).catch(err => line(step, 'press-failed', undefined, err))
       return true
     },
     /** His message while the script runs. `consumed` → the session is not woken; `meta` → it is, with these attributes. */
     onMessage(m: TalkMessage): Promise<Heard> {
-      return mine(m) ? inTurn(async () => (closedBySession() ? null : hear(m))) : Promise.resolve(null)
+      if (!mine(m)) return Promise.resolve(null)
+      return inOrder(async () => (on ? hear(m) : null)).catch(err => {
+        line(state.step, 'message-failed', undefined, err)
+        return null
+      })
     },
-    /** The words of a voice that reached the session as a placeholder while `step` was open or told. They move the script
-     * only while that very question is still open, or that story still waited for. */
-    onLateVoice(m: TalkMessage, step: string): Promise<Heard> {
-      return mine(m)
-        ? inTurn(async () => {
-          if (closedBySession()) return null
-          const told = state.story?.step === step && !state.story.over
-          return told || (state.open && state.step === step) ? hear(m) : null
-        })
-        : Promise.resolve(null)
+    /** A message of his has come in and is on its way to onMessage, maybe through a slow download: his story goes on. */
+    onArrival(chatId: string, fromId: string, msgId?: number): void {
+      if (!on || msgId == null || fromId !== d.ownerId() || chatId !== fromId) return
+      coming = msgId
+      if (!state.story?.until) return
+      state.story.until = now() + storyWait
+      save()
+      arm()
     },
     /** The agent answered him while a question is open → that question once more, after the agent's last message; it
      * answered his story → the next question. */
-    onAgentReply(chatId: string): void {
-      if (!on || chatId !== d.ownerId()) return
-      askedAt = 0
-      if (owed) { // the answer to a story the talk did not wait for: it repeats nothing
-        owed = false
+    onAgentReply(chatId: string, replyTo?: number): void {
+      if (!on || chatId !== d.ownerId() || stopped()) return
+      const { story } = state
+      if (story) {
+        // It answers the message it replies to and all before it. The talk goes on when that is all he has sent.
+        if (coming || (replyTo ?? story.last) < story.last) return
+        if (!story.heard) line(story.step, 'story-answered')
+        story.heard = true
+        if (story.until !== null) story.until = now() + (d.repeatAfterMs ?? 3000)
+        save()
+        arm()
         return
       }
-      const s = state.story
-      if (s && !s.over) {
-        if (!s.replies) line(s.step, 'story-answered', now() - s.at)
-        s.replies += 1
-        if (save() && s.replies >= s.parts) hold()
-        return
-      }
-      if (!repeatWanted) return
+      if (!repeatWanted || (replyTo ?? asked) < asked) return
       clearTimeout(repeatTimer)
       repeatTimer = setTimeout(() => {
         void inOrder(async () => {
-          if (closedBySession() || !repeatWanted || !state.open) return
+          if (!on || !repeatWanted || !state.open) return
           repeatWanted = false
           await askAgain()
         }).catch(() => {})
