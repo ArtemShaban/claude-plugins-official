@@ -12,7 +12,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSy
 import { tmpdir } from 'os'
 import { join } from 'path'
 import CASES from './group-people.cases.json'
-import { MEMBER_BOUND } from './group-access'
+import { MEMBER_BOUND, mayGiveTasks, type GroupGatePolicy } from './group-access'
 
 const BOT = 'test_bot'
 const NOW_S = Math.floor(Date.now() / 1000)
@@ -167,6 +167,8 @@ function install(locked: boolean, groups: Record<string, unknown>) {
   // Locked: the home copy lists no group — what wakes there comes from the host's list alone.
   writeFileSync(join(stateDir, 'access.json'), JSON.stringify({ ...access, ...(locked ? { groups: {} } : {}), pending: {} }))
   writeFileSync(join(data, 'config.json'), JSON.stringify({ user: { telegram_chat_id: ids.owner } }))
+  // These rights are already told (people-notice.ts has its own tests): no line into his DM here.
+  writeFileSync(join(stateDir, 'people-told.json'), JSON.stringify({ groups: Object.fromEntries(Object.entries(groups).map(([g, e]) => [g, mayGiveTasks(e as GroupGatePolicy)])) }))
   const updatesFile = join(dir, 'updates.json')
   const preload = join(dir, 'preload.ts')
   const callsLog = join(dir, 'calls.log')
