@@ -1217,6 +1217,18 @@ mcp.setRequestHandler(ListToolsRequestSchema, async () => ({
       },
     },
     {
+      name: 'create_topic',
+      description: "Create a forum topic in a configured group (skill telegram-bot, «create_topic»). The whole group sees it: only on the owner's or a co-owner's own order, or inside a grant. The bot must be a group admin with the right «Manage topics»; without it Telegram refuses. Returns the topic number (message_thread_id for reply) and its name. After a timeout, a network error or a 5xx the topic may already exist: do not call again, ask the person whether it appeared.",
+      inputSchema: {
+        type: 'object',
+        properties: {
+          chat_id: { type: 'string', description: 'The group chat id' },
+          name: { type: 'string', description: 'The topic name, 1-128 characters' },
+        },
+        required: ['chat_id', 'name'],
+      },
+    },
+    {
       name: 'download_attachment',
       description: 'Download a file attachment from a Telegram message to the local inbox. Use when the inbound <channel> meta shows attachment_file_id. Returns the local file path ready to Read. Telegram caps bot downloads at 20MB.',
       inputSchema: {
@@ -1638,6 +1650,21 @@ mcp.setRequestHandler(CallToolRequestSchema, async req => {
           { type: 'emoji', emoji: args.emoji as ReactionTypeEmoji['emoji'] },
         ])
         return { content: [{ type: 'text', text: 'reacted' }] }
+      }
+      case 'create_topic': {
+        const chat_id = args.chat_id as string
+        assertAllowedChat(chat_id)
+        // assertAllowedChat also passes the DMs of allowFrom; the name store below is for access.groups only.
+        if (loadAccess().groups[chat_id] == null) throw new Error(`chat ${chat_id} is not a configured group`)
+        const topic = await bot.api.createForumTopic(chat_id, args.name as string)
+        // Stored from the answer: Telegram may send the bot no update about its own action. The answer has no date.
+        learnTopicName(
+          ARCHIVE_ROOT,
+          chat_id,
+          { message_thread_id: topic.message_thread_id, date: Math.floor(Date.now() / 1000), forum_topic_created: { name: topic.name } },
+          line => safeStderr(line + '\n'),
+        )
+        return { content: [{ type: 'text', text: `create_topic: ${chat_id} topic ${topic.message_thread_id} «${topic.name}» created` }] }
       }
       case 'download_attachment': {
         const file_id = args.file_id as string

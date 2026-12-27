@@ -2,6 +2,7 @@
  * Topic watch — server.ts end to end: the real server.ts against a fake Bot API (preload; no network, no real
  * token), driven over MCP stdio (`tools/call topic_watch`) while updates are fed batch by batch.
  * Spec: sam-data dev/analysis/2026-12-02-tg-topic-wake-plugin-spec.md AC-1..AC-6 (P2, P3).
+ * The last block drives `create_topic` on the same server: sam-data dev/specs/2026-12-27-tg-create-topic-spec.md §3.
  *
  * STATE ISOLATION (dev-rules §1.2): HOME and TELEGRAM_STATE_DIR are under a fresh mkdtemp dir; the preload points
  * access-lock.ts's LOCK_DIR (and the co-owners file) at a missing path inside it (the team-group.server.test.ts
@@ -11,6 +12,7 @@ import { describe, test, expect, beforeAll, afterAll } from 'bun:test'
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'fs'
 import { tmpdir } from 'os'
 import { join } from 'path'
+import { readTopics } from './tg-archive'
 
 const OWNER = 111111111
 const MEMBER = 444444444
@@ -20,6 +22,7 @@ const BOT = 'test_bot'
 const TEAM = -1001112223334
 const PLAIN = -1005556667778 // a configured non-team group: requireMention, everyone allowed (archived, not woken)
 const UNCONF = -1009998887776 // not in access.groups
+const GATED = -1007778889990 // a configured group the tools may only read
 const T = 18
 const NOW_S = Math.floor(Date.now() / 1000)
 
@@ -30,6 +33,7 @@ let archive: string
 let watchesFile: string
 let updatesFile: string
 let callsLog: string
+let createLog: string
 let accessBefore: string
 let child: ReturnType<typeof Bun.spawn> | null = null
 let stderr = ''
@@ -81,11 +85,12 @@ async function rpc(method: string, params: unknown): Promise<any> {
   }
   return responses.get(id)
 }
-async function topicWatch(args: Record<string, unknown>): Promise<{ text: string; isError: boolean }> {
-  const r = await rpc('tools/call', { name: 'topic_watch', arguments: args })
+async function callTool(name: string, args: Record<string, unknown>): Promise<{ text: string; isError: boolean }> {
+  const r = await rpc('tools/call', { name, arguments: args })
   const res = r.result ?? {}
   return { text: res.content?.[0]?.text ?? JSON.stringify(r), isError: res.isError === true }
 }
+const topicWatch = (args: Record<string, unknown>) => callTool('topic_watch', args)
 
 /** Feed updates and wait until each one's archive line exists (or `expectArchived` says it must not), then settle. */
 async function feed(updates: ReturnType<typeof msg>[], expectArchived: [number, number][]): Promise<void> {
@@ -109,6 +114,7 @@ beforeAll(async () => {
     groups: {
       [String(TEAM)]: { team: true, requireMention: true, allowFrom: ['none'] },
       [String(PLAIN)]: { requireMention: true, allowFrom: [] },
+      [String(GATED)]: { requireMention: true, allowFrom: [], postPolicy: 'gated' },
     },
     pending: {},
   }))
@@ -122,6 +128,8 @@ beforeAll(async () => {
   writeFileSync(updatesFile, '[]')
   callsLog = join(dir, 'calls.log')
   writeFileSync(callsLog, '')
+  createLog = join(dir, 'create.log')
+  writeFileSync(createLog, '')
   const preload = join(dir, 'fake-bot-api.ts')
   writeFileSync(preload, /* ts */ `
 import { appendFileSync, readFileSync, writeFileSync } from 'fs'
@@ -139,13 +147,22 @@ plugin({
 })
 const LOG = ${JSON.stringify(callsLog)}
 const UPDATES = ${JSON.stringify(updatesFile)}
+const CREATED = ${JSON.stringify(createLog)}
 const fake = async (url: any, init?: any) => {
   const method = String(url).split('/').pop()!
   let payload: any = {}
   try { payload = JSON.parse(init?.body ?? '{}') } catch {}
   appendFileSync(LOG, method + (payload.message_id != null ? ' ' + payload.message_id : '') + '\\n')
   let result: unknown = true
-  if (method === 'getMe') result = ${JSON.stringify({ id: BOT_ID, is_bot: true, first_name: 'bot', username: BOT })}
+  if (method === 'createForumTopic') {
+    appendFileSync(CREATED, JSON.stringify(payload) + '\\n')
+    const refuse = (code: number, description: string) =>
+      new Response(JSON.stringify({ ok: false, error_code: code, description }), { status: code, headers: { 'content-type': 'application/json' } })
+    if (payload.name === 'НЕТ ПРАВ') return refuse(400, 'Bad Request: not enough rights to create a topic')
+    if (payload.name === 'ТАЙМАУТ') return refuse(504, 'Gateway Timeout')
+    // Telegram's own version of the name differs from the asked one here: the answer and the store must carry it.
+    result = { message_thread_id: 4242, name: payload.name.trim(), icon_color: 7322096 }
+  } else if (method === 'getMe') result = ${JSON.stringify({ id: BOT_ID, is_bot: true, first_name: 'bot', username: BOT })}
   else if (method === 'getUpdates') {
     await new Promise(r => setTimeout(r, 100))
     let q: any[] = []
@@ -332,5 +349,49 @@ describe('topic watch — the real server (spec AC-1..AC-6)', () => {
 
   test('AC-6: access.json byte-equal after the whole suite', () => {
     expect(readFileSync(join(stateDir, 'access.json'), 'utf8')).toBe(accessBefore)
+  })
+})
+
+describe('create_topic — the real server (create-topic spec §3, criteria 1-5)', () => {
+  const created = () => readFileSync(createLog, 'utf8').split('\n').filter(Boolean).map(l => JSON.parse(l))
+  const topicsOf = (chat: number) => readTopics(archive, String(chat), () => {})
+  let watchesBefore: string
+
+  beforeAll(() => {
+    watchesBefore = readFileSync(watchesFile, 'utf8')
+  })
+
+  test('criterion 3: an unlisted group, the DM of the owner, a gated group → refused, no Bot API request', async () => {
+    for (const [chat, reason] of [[UNCONF, 'not allowlisted'], [OWNER, 'not a configured group'], [GATED, 'read-only']] as const) {
+      const r = await callTool('create_topic', { chat_id: String(chat), name: 'Рилсы' })
+      expect(r.isError, `${chat} → ${r.text}`).toBe(true)
+      expect(r.text).toContain(reason)
+    }
+    expect(created()).toEqual([])
+  }, 30000)
+
+  test('criterion 4: no rights → the reason of Telegram; 504 → an error after one request; no name is stored', async () => {
+    const denied = await callTool('create_topic', { chat_id: String(TEAM), name: 'НЕТ ПРАВ' })
+    expect(denied.isError).toBe(true)
+    expect(denied.text).toContain('not enough rights to create a topic')
+    const gateway = await callTool('create_topic', { chat_id: String(TEAM), name: 'ТАЙМАУТ' })
+    expect(gateway.isError).toBe(true)
+    expect(gateway.text).toContain('504')
+    expect(created().map(c => c.name)).toEqual(['НЕТ ПРАВ', 'ТАЙМАУТ'])
+    expect(topicsOf(TEAM)).toEqual({})
+  }, 30000)
+
+  test('criteria 1, 2: one request with this chat and name; the answer and topics.jsonl carry what Telegram returned', async () => {
+    const before = created().length
+    const r = await callTool('create_topic', { chat_id: String(TEAM), name: ' Рилсы ' })
+    expect(r.isError, r.text).toBe(false)
+    expect(created().slice(before)).toEqual([{ chat_id: String(TEAM), name: ' Рилсы ' }])
+    expect(r.text).toBe(`create_topic: ${TEAM} topic 4242 «Рилсы» created`)
+    expect(topicsOf(TEAM)['4242']?.name).toBe('Рилсы')
+  }, 30000)
+
+  test('criterion 5: access.json and the topic subscriptions are byte-equal', () => {
+    expect(readFileSync(join(stateDir, 'access.json'), 'utf8')).toBe(accessBefore)
+    expect(readFileSync(watchesFile, 'utf8')).toBe(watchesBefore)
   })
 })
