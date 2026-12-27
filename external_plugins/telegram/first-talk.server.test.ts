@@ -7,7 +7,7 @@
 import { afterAll, describe, expect, test } from 'bun:test'
 import { appendFileSync, existsSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'fs'
 import { join } from 'path'
-import { DATA_NAME, logPathOf } from './first-talk'
+import { DATA_NAME, DATA_NAME_V6, logPathOf } from './first-talk'
 import { OWNER, fakeInstall, until, type Made } from './first-talk.fake'
 import { coreDirOf } from './yes-no'
 
@@ -28,9 +28,9 @@ const FRIEND = 222222222
 const cleanup: (() => void)[] = []
 afterAll(() => { for (const c of cleanup.splice(0)) c() })
 
-function start(o: { token?: boolean; old?: boolean; data?: boolean; made?: Made; slowStartMs?: number; picture?: boolean } = {}) {
+function start(o: { token?: boolean; old?: boolean; data?: boolean; made?: Made; slowStartMs?: number; picture?: boolean; v6?: unknown } = {}) {
   const data = o.picture ? { ...DATA, screens: { ...DATA.screens, S1: { ...DATA.screens.S1, picture: t('assets/p.png') } } } : DATA
-  const at = fakeInstall(o.data === false ? {} : { [DATA_NAME]: JSON.stringify(data), 'assets/p.png': 'png' }, 'en', {}, o.made)
+  const at = fakeInstall(o.data === false ? {} : { [DATA_NAME]: JSON.stringify(data), ...(o.v6 ? { [DATA_NAME_V6]: JSON.stringify(o.v6) } : {}), 'assets/p.png': 'png' }, 'en', {}, o.made)
   const updates = join(at.home, 'updates.jsonl')
   const callsLog = join(at.home, 'calls.jsonl')
   const allowed = join(at.home, 'allowed')
@@ -252,6 +252,29 @@ describe('a new install without a token', () => {
     await until(() => s.wakes().length === 3)
     expect(s.wakes()[2].meta).toMatchObject({ event: 'first_talk', first_talk: 'done' })
   }, 20000)
+
+  test('the second script: his story wakes the session with first_talk="story"; its reply, two buttons in a row, brings the next question', async () => {
+    const v6 = {
+      ...DATA, version: 2, only_for: [OWNER], order: ['S1', 'eat', 'S6'],
+      screens: { ...DATA.screens, eat: { messages: [t('What ate your time?')], typed: 'story', late: t('Noted.'), rows: [['skip']], buttons: { skip: { label: t('Skip') } } } },
+    }
+    const s = start({ token: true, v6 })
+    s.allow()
+    await until(() => s.sent().length === 1, 5000)
+    s.press('ft:S1:skip', 900)
+    await until(() => s.sent().length === 2)
+    const id = s.say({ photo: [{ file_id: 'f', file_unique_id: 'u', width: 1, height: 1 }], caption: 'reports' })
+    await until(() => s.wakes().length === 1, 8000)
+    expect(s.wakes()[0]).toMatchObject({ content: 'reports', meta: { message_id: id, first_talk_step: 'eat', first_talk: 'story' } })
+    mkdirSync(join(coreDirOf(s.home), 'tools'), { recursive: true })
+    writeFileSync(join(coreDirOf(s.home), 'tools', 'sam_data.py'), "print('true')\n")
+    const alone = await s.rpc('tools/call', { name: 'reply', arguments: { chat_id: OWNER, text: 'x', columns: 2 } })
+    expect([alone.result.isError, s.sent().length]).toEqual([true, 2])
+    await s.rpc('tools/call', { name: 'reply', arguments: { chat_id: OWNER, text: 'Noted: reports.', buttons: ['A', 'B', 'C'], columns: 2 } })
+    await until(() => s.sent().length === 4, 6000)
+    expect(s.sent().map(c => c.text).slice(2)).toEqual(['Noted: reports.', 'Pick.'])
+    expect(s.sent()[2].reply_markup.inline_keyboard.map((r: { text: string }[]) => r.map(b => b.text))).toEqual([['A', 'B'], ['C']])
+  }, 30000)
 
   test('stdin closed while waiting → a clean exit', async () => {
     const s = start()

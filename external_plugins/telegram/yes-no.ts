@@ -23,7 +23,7 @@
 // so «сделал» can never pass as «да»: no approval rail reads ✅.
 //
 // Choice (spec sam-data dev/analysis/2026-12-22-buttons-everywhere-spec.md §2.1-2.3): the reply tool's
-// `buttons: ["<label>", …]` puts 1-8 buttons, one per row, under a question or an offer — the many-label form of
+// `buttons: ["<label>", …]` puts 1-8 buttons, one per row (`columns: 2` → two), under a question or an offer — the many-label form of
 // «Готово»: same switch, same press rules, same ✅ envelope. The data is the option's number (yn:1 … yn:8), never its
 // text; the label comes back from the message itself. Both kinds also carry the pressed label as `reaction_label`.
 // `yn:g` stays free: it is kept for D-1172.
@@ -185,9 +185,18 @@ export function doneKeyboard(label: string): Button[][] {
   return [[{ text: label, callback_data: DONE }]]
 }
 
-/** One button per row, the data = its number: `yn:1` … `yn:8`. */
-export function choicesKeyboard(labels: readonly string[]): Button[][] {
-  return labels.map((text, i) => [{ text, callback_data: `yn:${i + 1}` }])
+/** `columns: 2` beside `buttons`: two in a row. Absent → one. Throws on anything else and without `buttons`. */
+export function wantsColumns(args: { columns?: unknown; buttons?: unknown }): 1 | 2 {
+  if (args.columns == null) return 1
+  if (args.columns !== 2) throw new Error('columns must be 2 (leave it out for one button per row)')
+  if (args.buttons == null) throw new Error('columns goes only with buttons')
+  return 2
+}
+
+/** One button per row, or two (an odd last one alone); the data = its number: `yn:1` … `yn:8`. */
+export function choicesKeyboard(labels: readonly string[], columns: 1 | 2 = 1): Button[][] {
+  const all = labels.map((text, i) => ({ text, callback_data: `yn:${i + 1}` }))
+  return all.flatMap((_, i) => (i % columns ? [] : [all.slice(i, i + columns)]))
 }
 
 /** One row, two columns: «Да» «Нет» — captions in the person's language (ui-lang.ts); data unchanged. */

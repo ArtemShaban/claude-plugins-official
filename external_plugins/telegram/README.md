@@ -117,8 +117,8 @@ signed approval channel. Core's 👍 check (`tools/owner_approval.py`) refuses a
 
 ### Choice buttons
 
-`reply` with `buttons: ["<label>", …]` puts 1-8 buttons, one per row, under a question or an
-offer: the possible answers; each label is one line, at most 32 characters, no two equal. Same
+`reply` with `buttons: ["<label>", …]` puts 1-8 buttons, one per row (with `columns: 2` — two, an odd last one
+alone), under a question or an offer: the possible answers; each label is one line, at most 32 characters, no two equal. Same
 switch and press rules as «Да / Нет»; off, or no press could count there → plain text, and the
 result says so. Refused together with `yes_no`, `done_button`, `checklist`, `files`, `voice`,
 `as_owner_to`. A press arrives as the same reaction envelope with `reaction_added` ✅,
@@ -168,6 +168,16 @@ for an answer the script understands; it gets one hand-over at the end.
 - **His face:** the greeting goes out as text with buttons, then the picture is put into the same message
   (`editMessageMedia`), beside the talk; it fails → the text stays. Before it one bot command is set and deleted
   (`setMyCommands`, `deleteMyCommands`): the change makes a phone with the chat open reload the bot and redraw its avatar.
+- **The second script,** `first-talk-v6.json` beside the first (`version: 2`): played to a new owner whose id its `only_for`
+  names, or to every new one when it has no such line; broken or missing → the first script. A begun talk keeps its own file
+  (`script` in the state). What it may hold beyond the first: `**bold**`; `typed: "any"` (his words are the answer, whatever
+  they are; the same on a `words` screen after a button with `type`) and `typed: "story"`; `ack` (on a button, or on a screen
+  for his own words) — the first line of the next question; `when` on a screen or a button (`TalkWhen` in `first-talk.ts`) —
+  buttons with it stand in pairs.
+- **His story:** on a `story` screen his text, voice, photo, file or forward wakes the session with `first_talk="story"`,
+  and so does all he sends until the answer. The bot shows «typing», the next question comes 3 s after the session's `reply`;
+  none in 45 s → it comes by itself, opened by the screen's `late` line.
+- **The session ends the questions itself:** it writes `step: done` into the state (keeping the rest); nothing more is sent.
 - **To the session:** `first_talk_step="<screen>"` on a message the script could not take (a question, a task, a photo, a
   long text) — after the agent's `reply` the open question is asked once more; `first_talk="done"` — the hand-over: an event
   (`event="first_talk"`), or, when he named his own task, the attributes `first_talk_answers` and `first_talk_state` on
@@ -175,8 +185,10 @@ for an answer the script understands; it gets one hand-over at the end.
 - **State:** sam-data `state/onboarding/first-talk.json` (step, keys, message ids; no texts). To play it again on a test
   install: write `{"version":1,"step":"S1"}` there and reconnect the plugin. To switch it off everywhere: remove the data file.
 - **Log:** `~/.local/state/sam/first-talk.log` — time, step, event, ms, error class. The greeting: `probe-start`, `allowed`, `sent`,
-  `avatar-nudge`, `picture`.
-- **See all screens in seconds, no bot:** `bun first-talk.replay.ts <core>/.claude/skills/user-onboarding [en|ru|id] [--json]`.
+  `avatar-nudge`, `picture`. The second script: `script:first-talk-v6.json` at the start, `story`, `story-answered` and
+  `story-late` with ms, `closed-by-session`, `v6-broken`.
+- **See all screens in seconds, no bot:** `bun first-talk.replay.ts <core>/.claude/skills/user-onboarding [en|ru|id] [--json] [--v6]`
+  (`--v6` — the seven walks of the second script).
 - **Tests on the real texts:** `FIRST_TALK_SKILL=<core>/.claude/skills/user-onboarding bun test first-talk` (skipped without it).
 
 ## Photos
