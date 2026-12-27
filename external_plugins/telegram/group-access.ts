@@ -232,12 +232,33 @@ const MAX_PEOPLE = 50
 /** Telegram's own senders, never a person: service messages, anonymous group admins, channels. */
 const SERVICE_IDS: ReadonlySet<string> = new Set(['777000', '1087968824', '136817688'])
 
-/** `people` of a team entry: "all", or 1–50 user ids as strings. Anything else, one bad id included → nobody extra. */
+export type People = 'all' | string[]
+
+/** `people` of a team entry: "all", or 1–50 user ids as strings. Anything else, one bad id included → [], nobody extra. */
+export function peopleList(people: unknown): People {
+  if (people === 'all') return people
+  const valid = Array.isArray(people) && people.length <= MAX_PEOPLE && people.every(p => typeof p === 'string' && PERSON_ID.test(p))
+  return valid ? people.filter(p => !SERVICE_IDS.has(p)) : []
+}
+
 export function peopleAllow(people: unknown, senderId: string): boolean {
   if (SERVICE_IDS.has(senderId)) return false
-  if (people === 'all') return true
-  return Array.isArray(people) && people.length <= MAX_PEOPLE &&
-    people.every(p => typeof p === 'string' && PERSON_ID.test(p)) && people.includes(senderId)
+  const list = peopleList(people)
+  return list === 'all' || list.includes(senderId)
+}
+
+/**
+ * Who may give tasks in a configured group besides the owner and co-owners, by the rules of the inbound gate:
+ * a team group — `people` (teamMessageDecision); an ordinary one — `allowFrom`, empty = everyone (groupMessageDecision),
+ * and nobody with wakeOnMention:false.
+ */
+export function mayGiveTasks(policy: GroupGatePolicy | undefined): People {
+  if (policy == null) return []
+  if (isTeamGroup(policy)) return peopleList(policy.people)
+  if (policy.wakeOnMention === false) return []
+  const allow = policy.allowFrom ?? []
+  if (!Array.isArray(allow)) return []
+  return allow.length === 0 ? 'all' : allow.filter(id => PERSON_ID.test(id)) // ["none"] = nobody
 }
 
 /**
