@@ -34,6 +34,7 @@ let watchesFile: string
 let updatesFile: string
 let callsLog: string
 let createLog: string
+let holdFile: string // while it exists, the fake API keeps the createForumTopic answer in flight
 let accessBefore: string
 let child: ReturnType<typeof Bun.spawn> | null = null
 let stderr = ''
@@ -130,9 +131,10 @@ beforeAll(async () => {
   writeFileSync(callsLog, '')
   createLog = join(dir, 'create.log')
   writeFileSync(createLog, '')
+  holdFile = join(dir, 'hold-create')
   const preload = join(dir, 'fake-bot-api.ts')
   writeFileSync(preload, /* ts */ `
-import { appendFileSync, readFileSync, writeFileSync } from 'fs'
+import { appendFileSync, existsSync, readFileSync, writeFileSync } from 'fs'
 import { plugin } from 'bun'
 plugin({
   name: 'test-lock-dir',
@@ -148,6 +150,7 @@ plugin({
 const LOG = ${JSON.stringify(callsLog)}
 const UPDATES = ${JSON.stringify(updatesFile)}
 const CREATED = ${JSON.stringify(createLog)}
+const HOLD = ${JSON.stringify(holdFile)}
 const fake = async (url: any, init?: any) => {
   const method = String(url).split('/').pop()!
   let payload: any = {}
@@ -160,8 +163,10 @@ const fake = async (url: any, init?: any) => {
       new Response(JSON.stringify({ ok: false, error_code: code, description }), { status: code, headers: { 'content-type': 'application/json' } })
     if (payload.name === 'НЕТ ПРАВ') return refuse(400, 'Bad Request: not enough rights to create a topic')
     if (payload.name === 'ТАЙМАУТ') return refuse(504, 'Gateway Timeout')
+    while (existsSync(HOLD)) await new Promise(r => setTimeout(r, 10))
     // Telegram's own version of the name differs from the asked one here: the answer and the store must carry it.
-    result = { message_thread_id: 4242, name: payload.name.trim(), icon_color: 7322096 }
+    // A number at the end of the name is the topic number; none → 4242.
+    result = { message_thread_id: Number(/\\d+$/.exec(payload.name)?.[0] ?? 4242), name: payload.name.trim(), icon_color: 7322096 }
   } else if (method === 'getMe') result = ${JSON.stringify({ id: BOT_ID, is_bot: true, first_name: 'bot', username: BOT })}
   else if (method === 'getUpdates') {
     await new Promise(r => setTimeout(r, 100))
@@ -388,6 +393,37 @@ describe('create_topic — the real server (create-topic spec §3, criteria 1-5)
     expect(created().slice(before)).toEqual([{ chat_id: String(TEAM), name: ' Рилсы ' }])
     expect(r.text).toBe(`create_topic: ${TEAM} topic 4242 «Рилсы» created`)
     expect(topicsOf(TEAM)['4242']?.name).toBe('Рилсы')
+  }, 30000)
+
+  const renamed = (id: number, topic: number, name: string, date: number) => {
+    const u = msg(id, TEAM, member, { forum_topic_edited: { name } }, topic)
+    u.message.date = date
+    return u
+  }
+
+  test('review r1: a rename seen before the creation answer stays, for an answer in the same second and a later one', async () => {
+    for (const [topic, sameSecond] of [[501, true], [502, false]] as const) {
+      writeFileSync(holdFile, '')
+      const asked = created().length
+      const call = callTool('create_topic', { chat_id: String(TEAM), name: `Тема ${topic}` })
+      const until = Date.now() + 10000
+      while (created().length === asked && Date.now() < until) await new Promise(r => setTimeout(r, 20))
+      const renameS = Math.floor(Date.now() / 1000) + (sameSecond ? 2 : -60)
+      await feed([renamed(300 + topic, topic, 'Новое имя', renameS)], [])
+      expect(topicsOf(TEAM)[String(topic)]?.name).toBe('Новое имя')
+      if (sameSecond) await new Promise(r => setTimeout(r, Math.max(0, renameS * 1000 + 50 - Date.now())))
+      rmSync(holdFile)
+      const r = await call
+      expect(r.isError, r.text).toBe(false)
+      expect(r.text).toContain(`topic ${topic} «Тема ${topic}»`)
+      expect(topicsOf(TEAM)[String(topic)]?.name, sameSecond ? 'same second' : 'later answer').toBe('Новое имя')
+    }
+  }, 30000)
+
+  test('review r1: a rename seen after the creation answer wins', async () => {
+    expect(topicsOf(TEAM)['4242']?.name).toBe('Рилсы')
+    await feed([renamed(900, 4242, 'Рилсы завода', Math.floor(Date.now() / 1000))], [])
+    expect(topicsOf(TEAM)['4242']?.name).toBe('Рилсы завода')
   }, 30000)
 
   test('criterion 5: access.json and the topic subscriptions are byte-equal', () => {

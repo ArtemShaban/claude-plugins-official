@@ -1657,11 +1657,12 @@ mcp.setRequestHandler(CallToolRequestSchema, async req => {
         // assertAllowedChat also passes the DMs of allowFrom; the name store below is for access.groups only.
         if (loadAccess().groups[chat_id] == null) throw new Error(`chat ${chat_id} is not a configured group`)
         const topic = await bot.api.createForumTopic(chat_id, args.name as string)
-        // Stored from the answer: Telegram may send the bot no update about its own action. The answer has no date.
+        // Stored from the answer: Telegram may send the bot no update about its own action. The answer has
+        // no date, so date 0: any event with a Telegram date (a rename seen before this answer) outranks this name.
         learnTopicName(
           ARCHIVE_ROOT,
           chat_id,
-          { message_thread_id: topic.message_thread_id, date: Math.floor(Date.now() / 1000), forum_topic_created: { name: topic.name } },
+          { message_thread_id: topic.message_thread_id, date: 0, forum_topic_created: { name: topic.name } },
           line => safeStderr(line + '\n'),
         )
         return { content: [{ type: 'text', text: `create_topic: ${chat_id} topic ${topic.message_thread_id} «${topic.name}» created` }] }
