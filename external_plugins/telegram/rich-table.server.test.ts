@@ -15,6 +15,9 @@
  *
  * Last part: 2+ pictures of one reply go as an album. Spec: sam-data dev/specs/2026-12-24-tg-reply-album-spec.md §3
  * AC-1 … AC-7. Owner (tg 63044): «Присылай такие фотки альбомов».
+ *
+ * After AC-6: edit_message keeps a table a table. Spec: sam-data dev/specs/2026-12-25-tg-edit-table-spec.md §3
+ * AC-1 … AC-5. Owner (tg 63666): «почему ты прислал таблицу так плохо? хотя в другие разы таблицы присылал нормально?».
  */
 import { describe, test, expect, beforeAll, afterAll } from 'bun:test'
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, truncateSync, writeFileSync } from 'fs'
@@ -163,7 +166,7 @@ const fake = async (url: any, init?: any) => {
     const media = typeof payload.media === 'string' ? JSON.parse(payload.media) : [] // an album's items
     const files = (method === 'sendMediaGroup' ? media.map((m: any) => m.media) : [payload.photo ?? payload.document])
       .filter((a: any) => typeof a === 'string').map((a: string) => uploads[a.replace('attach://', '')])
-    appendFileSync(LOG, JSON.stringify({ method, files, media_types: media.map((m: any) => m.type), disable_notification: payload.disable_notification ?? null, text: payload.text ?? null, rich_message: payload.rich_message ?? null, parse_mode: payload.parse_mode ?? null, reply_markup: payload.reply_markup ?? null, reply_parameters: payload.reply_parameters ?? null, message_thread_id: payload.message_thread_id ?? null }) + '\\n')
+    appendFileSync(LOG, JSON.stringify({ method, message_id: payload.message_id ?? null, files, media_types: media.map((m: any) => m.type), disable_notification: payload.disable_notification ?? null, text: payload.text ?? null, rich_message: payload.rich_message ?? null, parse_mode: payload.parse_mode ?? null, reply_markup: payload.reply_markup ?? null, reply_parameters: payload.reply_parameters ?? null, message_thread_id: payload.message_thread_id ?? null }) + '\\n')
     const fails = existsSync(MODE) ? JSON.parse(readFileSync(MODE, 'utf8')) : {}
     const fail = fails[method]
     if (fail && fail.after > 0) {
@@ -178,9 +181,10 @@ const fake = async (url: any, init?: any) => {
       return json({ ok: false, error_code: Number(fail.mode), description: 'refused by the test' })
     }
     if (method === 'answerCallbackQuery') return json({ ok: true, result: true })
-    const base = { message_id: payload.message_id ?? next++, date: 1796800000, chat: { id: Number(payload.chat_id), type: 'private' } }
-    // A rich message comes back with rich_message and NO text (Bot API 10.1).
-    result = method === 'sendRichMessage' ? { ...base, rich_message: { blocks: [] } }
+    const base = { message_id: payload.message_id ?? next++, date: 1796800000, chat: { id: Number(payload.chat_id), type: 'private' },
+      ...(payload.reply_markup?.inline_keyboard ? { reply_markup: payload.reply_markup } : {}) }
+    // A rich message, sent or edited, comes back with rich_message and NO text (Bot API 10.1).
+    result = method === 'sendRichMessage' || payload.rich_message ? { ...base, rich_message: { blocks: [] } }
       : method === 'sendPhoto' ? { ...base, photo: [{ file_id: 'P1' }] }
       : method === 'sendMediaGroup' ? media.map((_: any, i: number) => ({ ...base, message_id: i ? next++ : base.message_id, media_group_id: 'g', photo: [{ file_id: 'P' + i }] }))
       : method === 'sendVoice' ? { ...base, voice: { file_id: 'V1' }, caption: payload.caption }
@@ -439,6 +443,71 @@ describe('AC-6 archive', () => {
     const u = unconfirmedLines().find(l => l.text === marker)
     expect(u).toEqual(expect.objectContaining({ kind: 'text', outcome: 'unknown' }))
   })
+})
+
+// ── edit_message keeps a table a table (spec 2026-12-25-tg-edit-table) ─────────────────────────────────────────
+
+describe('edit_message with a table', () => {
+  const edit = (args: Record<string, unknown>) => tool('edit_message', { message_id: '42', ...args })
+
+  test('AC-1 one editMessageText with the rich html, no text, no parse_mode', async () => {
+    setFail({})
+    const r = await edit({ text: SAMPLE_A })
+    expect(r.isError, r.text).toBe(false)
+    expect(r.text).toBe('edited (id: 42)')
+    expect(r.sent.map(s => [s.method, s.message_id])).toEqual([['editMessageText', 42]])
+    expect(r.sent[0].rich_message).toEqual({ html: markdownToTelegramHtml(SAMPLE_A, { rich: true }) })
+    expect([r.sent[0].text, r.sent[0].parse_mode, r.sent[0].reply_markup]).toEqual([null, null, null])
+  })
+
+  test('AC-2 the done button stays on the table, through a second edit too', async () => {
+    setFail({})
+    const sent = await reply({ text: 'считаю', done_button: 'Готово' })
+    const message_id = sent.text.match(/id: ([0-9]+)/)![1]
+    for (const text of [SAMPLE_A, SAMPLE_B]) {
+      const r = await edit({ message_id, text })
+      expect(r.text).toBe(`edited (id: ${message_id}) +buttons kept`)
+      expect(r.sent.length).toBe(1)
+      expect(r.sent[0].rich_message).toEqual({ html: markdownToTelegramHtml(text, { rich: true }) })
+      expect(r.sent[0].reply_markup).toEqual({ inline_keyboard: [[{ text: 'Готово', callback_data: 'yn:d' }]] })
+    }
+  })
+
+  for (const mode of ['400', '504', 'throw'] as const) {
+    test(`AC-3 ${mode} → that one rich call and an error, never the raw table`, async () => {
+      setFail({ editMessageText: { mode } })
+      const r = await edit({ text: SAMPLE_A })
+      setFail({})
+      expect(r.isError, r.text).toBe(true)
+      expect(r.text).toStartWith('edit_message failed')
+      expect(r.sent.map(s => [s.method, s.text])).toEqual([['editMessageText', null]])
+      expect(r.sent[0].rich_message).not.toBeNull()
+    })
+  }
+
+  test("AC-4 the archive line: kind text, the agent's text, of_msg_id", async () => {
+    setFail({})
+    const r = await edit({ message_id: '43', text: SAMPLE_C })
+    expect(r.isError, r.text).toBe(false)
+    const lines = outLines().filter(l => l.of_msg_id === 43)
+    expect(lines).toEqual([expect.objectContaining({ kind: 'text', text: SAMPLE_C, msg_id: 43, direction: 'out' })])
+  })
+
+  const FENCED = '```\n| a | b |\n|---|---|\n| 1 | 2 |\n```'
+  const AS_BEFORE: [string, Record<string, unknown>, string, string | null][] = [
+    ['no table, auto', { text: '**жирный** и текст' }, '<b>жирный</b> и текст', 'HTML'],
+    ['a table inside a code fence, auto', { text: FENCED }, '<pre><code>| a | b |\n|---|---|\n| 1 | 2 |</code></pre>', 'HTML'],
+    ["a table, format 'text'", { text: SAMPLE_A, format: 'text' }, SAMPLE_A, null],
+    ["a table, format 'markdownv2'", { text: SAMPLE_A, format: 'markdownv2' }, SAMPLE_A, 'MarkdownV2'],
+  ]
+  for (const [name, args, text, parseMode] of AS_BEFORE) {
+    test(`AC-5 as before: ${name}`, async () => {
+      setFail({})
+      const r = await edit(args)
+      expect(r.isError, r.text).toBe(false)
+      expect(r.sent.map(s => [s.method, s.message_id, s.text, s.parse_mode, s.rich_message])).toEqual([['editMessageText', 42, text, parseMode, null]])
+    })
+  }
 })
 
 // ── no hidden second send after an unknown outcome (spec 2026-12-23-tg-504-resend) ─────────────────────────────

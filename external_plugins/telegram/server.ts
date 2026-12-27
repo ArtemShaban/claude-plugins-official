@@ -62,6 +62,7 @@ import {
   type BufferEntry,
 } from './group-buffer'
 import { sendWithAutoFormat, buildVoiceCaption, hasMarkdownTable, markdownToTelegramHtml, RICH_MESSAGE_MAX } from './telegram-format'
+import { messageText, ownTextWithLinks, withButtons } from './message-links'
 import { readRichMessage } from './rich-message'
 import { appendArchive, archiveRoot, inboundTopicName, isTopicServiceMessage, learnTopicName, messageContextMeta, safeAttr, senderDisplayMeta, viaBotMeta } from './tg-archive'
 import { createSecretary, directResultText, loadSecretaryState, previewResultText, secretaryRoot, type SecretaryApi } from './secretary'
@@ -70,9 +71,10 @@ import { createTopicPackets } from './topic-packets'
 import { createGroupsSeen } from './groups-seen'
 import { catchUp, createKeeper, createOutStore, isOwnDeliveredMedia, isUnknownOutcome, rememberPhotoSource, rememberRichOriginal, type Download } from './chat-store'
 import { clipUtf16, safeName } from './text-clip'
-import { CO_OWNERS_FILE, SUFFIX_BUTTONS_NOT_HERE, SUFFIX_BUTTONS_OFF, SUFFIX_BUTTONS_ON, SUFFIX_DONE_NOT_HERE, SUFFIX_DONE_OFF, SUFFIX_DONE_ON, SUFFIX_NOT_HERE, SUFFIX_OFF, SUFFIX_ON, buttonsCanCount, choicesKeyboard, createButtonsLog, doneKeyboard, handleYesNoPress, readCoOwners, settingOn, wantsButtons, wantsDoneButton, wantsYesNo, yesNoButtonsOn, yesNoKeyboard } from './yes-no'
+import { CO_OWNERS_FILE, SUFFIX_BUTTONS_NOT_HERE, SUFFIX_BUTTONS_OFF, SUFFIX_BUTTONS_ON, SUFFIX_DONE_NOT_HERE, SUFFIX_DONE_OFF, SUFFIX_DONE_ON, SUFFIX_NOT_HERE, SUFFIX_OFF, SUFFIX_ON, buttonsCanCount, choicesKeyboard, createButtonsLog, doneKeyboard, handleYesNoPress, readCoOwners, settingOn, suffixDoneAuto, wantsButtons, wantsDoneButton, wantsYesNo, yesNoButtonsOn, yesNoKeyboard } from './yes-no'
 import { QUEUE_KEYBOARD_SWITCH, queueKeyboardFor } from './queue-keyboard'
-import { uiLangOf } from './ui-lang'
+import { captions, uiLangOf } from './ui-lang'
+import { asksHandStep } from './hand-step'
 import {
   buildChecklist,
   applyToggle,
@@ -1255,7 +1257,7 @@ mcp.setRequestHandler(ListToolsRequestSchema, async () => ({
           format: {
             type: 'string',
             enum: ['auto', 'text', 'markdownv2'],
-            description: "Rendering mode. Default 'auto': common markdown in the text (**bold**, *italic*, `code`, ```blocks```, [links](url), - lists, # headers) is automatically converted to Telegram formatting, with a guaranteed plain-text fallback if anything fails to parse — no manual escaping needed. 'text' forces fully literal plain output (no conversion at all). 'markdownv2' is a legacy mode: Telegram MarkdownV2 formatting where the caller must hand-escape every reserved character themselves.",
+            description: "Rendering mode. Default 'auto': common markdown in the text (**bold**, *italic*, `code`, ```blocks```, [links](url), - lists, # headers) is automatically converted to Telegram formatting, with a guaranteed plain-text fallback if anything fails to parse — no manual escaping needed. A text with a markdown table shows as a native table; if Telegram refuses that edit, the message stays unchanged and you get an error: send a new reply instead. 'text' forces fully literal plain output (no conversion at all). 'markdownv2' is a legacy mode: Telegram MarkdownV2 formatting where the caller must hand-escape every reserved character themselves.",
           },
         },
         required: ['chat_id', 'message_id', 'text'],
@@ -1346,6 +1348,15 @@ mcp.setRequestHandler(CallToolRequestSchema, async req => {
         const choices = wantsButtons({ buttons: args.buttons, yes_no: args.yes_no, done_button: args.done_button, checklist: args.checklist, files, voice: args.voice, as_owner_to: args.as_owner_to })
         const choicesHere = choices != null && buttonsCountIn(chat_id)
         const choicesOn = choicesHere && yesNoButtonsOn(homedir(), undefined, { warn: safeStderr })
+        // No button asked for, but the text hands the person a step for their own hands → the plugin puts «Готово» itself
+        // (hand-step.ts; spec 2026-12-25). Only in a DM where a press counts, and only on a plain text reply.
+        const autoDoneLabel =
+          !yesNo && doneLabel == null && choices == null && args.voice !== true && args.as_owner_to == null &&
+          files.length === 0 && (args.checklist == null || (Array.isArray(args.checklist) && args.checklist.length === 0)) &&
+          !String(chat_id).startsWith('-') && asksHandStep(text) && buttonsCountIn(chat_id) &&
+          yesNoButtonsOn(homedir(), undefined, { warn: safeStderr })
+            ? captions(uiLangOf(homedir())).done
+            : null
 
         // Secretary path (spec §2 C, D-876). Always returns or throws, so the
         // plain-reply code below is never affected. Sending in his name happens
@@ -1485,20 +1496,21 @@ mcp.setRequestHandler(CallToolRequestSchema, async req => {
           const replyMode = access.replyToMode ?? 'first'
           const chunks = chunk(text, limit, mode)
           // D-1161 (queue-keyboard.ts): a plain message into the owner's DM carries the queue buttons on its
-          // LAST chunk — only when no inline markup (yes_no / buttons / done_button) goes there and `queue-keyboard` is on.
+          // LAST chunk — only when no inline markup (yes_no / buttons / done_button / the plugin's own «Готово») goes there and `queue-keyboard` is on.
           // Decided ONCE, before the first chunk: a reply already in progress keeps it when the switch is turned
           // off meanwhile (documented in core docs/owner-delivery-rule.md; r1 f8). settingOn never throws.
           const queueKb = queueKeyboardFor(
             chat_id,
             lockOwnerId(ACCESS_LOCK, readLockedAccess, OWNER_TG_ID),
-            yesNoOn || doneOn || choicesOn,
+            yesNoOn || doneOn || choicesOn || autoDoneLabel != null,
             () => settingOn(QUEUE_KEYBOARD_SWITCH, homedir(), undefined, 'no queue keyboard, message sent without it', { strict: true, warn: safeStderr }),
           )
 
-          // The markup of the LAST message of this reply (at most one of the four; queueKb is null when any button is on).
+          // The markup of the LAST message of this reply (at most one of the five; queueKb is null when any button is on).
           const lastMarkup = {
             ...(yesNoOn ? { reply_markup: { inline_keyboard: yesNoKeyboard(uiLangOf(homedir())) } } : {}),
             ...(doneOn ? { reply_markup: { inline_keyboard: doneKeyboard(doneLabel as string) } } : {}),
+            ...(autoDoneLabel != null ? { reply_markup: { inline_keyboard: doneKeyboard(autoDoneLabel) } } : {}),
             ...(choicesOn ? { reply_markup: { inline_keyboard: choicesKeyboard(choices as string[]) } } : {}),
             ...(queueKb ? { reply_markup: queueKb } : {}),
           }
@@ -1633,9 +1645,10 @@ mcp.setRequestHandler(CallToolRequestSchema, async req => {
             : `sent ${sentIds.length} parts (ids: ${sentIds.join(', ')})`
         const yesNoNote = yesNo ? (yesNoOn ? SUFFIX_ON : !yesNoHere ? SUFFIX_NOT_HERE : SUFFIX_OFF) : ''
         const doneNote = doneLabel != null ? (doneOn ? SUFFIX_DONE_ON : !doneHere ? SUFFIX_DONE_NOT_HERE : SUFFIX_DONE_OFF) : ''
+        const autoDoneNote = autoDoneLabel != null ? suffixDoneAuto(autoDoneLabel) : ''
         firstTalk.onAgentReply(chat_id) // a question of the first talk is open → it is asked once more after this answer
         const choicesNote = choices != null ? (choicesOn ? SUFFIX_BUTTONS_ON : !choicesHere ? SUFFIX_BUTTONS_NOT_HERE : SUFFIX_BUTTONS_OFF) : ''
-        return { content: [{ type: 'text', text: result + voiceNote + yesNoNote + doneNote + choicesNote }] }
+        return { content: [{ type: 'text', text: result + voiceNote + yesNoNote + doneNote + autoDoneNote + choicesNote }] }
       }
       case 'react': {
         assertAllowedChat(args.chat_id as string)
@@ -1685,11 +1698,20 @@ mcp.setRequestHandler(CallToolRequestSchema, async req => {
         const editChatId = args.chat_id as string
         const editMessageId = Number(args.message_id)
         // tg-edit-buttons: the message's current inline keyboard rides on EVERY editMessageText call below (the
-        // formatted attempt, its plain fallback, text / markdownv2); none remembered → the call is as before.
+        // rich table, the formatted attempt, its plain fallback, text / markdownv2); none remembered → the call is as
+        // before.
         const keptKeyboard = keyboardMemory.get(editChatId, editMessageId)
         const markup = keptKeyboard ? { reply_markup: { inline_keyboard: keptKeyboard } } : {}
-        const edited =
-          editFormat === 'auto'
+        // Tables (spec sam-data dev/specs/2026-12-25-tg-edit-table-spec.md; owner tg 63666): the same rich message
+        // `reply` sends, in one call with no fallback: a refused edit leaves the old message as it was, while the text
+        // path would show the raw table.
+        const editRich = editFormat === 'auto' && hasMarkdownTable(args.text as string)
+          ? { html: markdownToTelegramHtml(args.text as string, { rich: true }) }
+          : undefined
+        if (editRich) rememberRichOriginal(editRich, args.text as string)
+        const edited = editRich
+          ? await bot.api.editMessageText(editChatId, editMessageId, editRich, markup)
+          : editFormat === 'auto'
             ? await sendWithAutoFormat(
                 (text, parseMode) =>
                   bot.api.editMessageText(
@@ -2449,7 +2471,8 @@ setInterval(() => {
 
 async function handleInbound(
   ctx: Context,
-  text: string,
+  // What the handler read: the raw text or caption, or a label of its own («(photo)», a poll, a rich message).
+  rawText: string,
   downloadImage: (() => Promise<string | undefined>) | undefined,
   attachment?: AttachmentMeta,
   // Archive-line kind for a file-less non-text message (location/contact/poll).
@@ -2461,6 +2484,10 @@ async function handleInbound(
   // unsupported_kind="<kind>" and only the body `(<kind>)`; the kind's content is never passed.
   unsupportedKind?: string,
 ): Promise<void> {
+  // The one string of this message for every reader below (wake, archive line, group buffer, idea inbox): with the
+  // addresses behind its words and buttons (message-links.ts). Decisions read the raw text. A kind the plugin cannot
+  // read passes nothing but its label.
+  const text = unsupportedKind ? rawText : messageText(ctx.message, rawText)
   const result = gate(ctx)
   if (result.action === 'unlisted') {
     // D-1323: the connect wake — this one message only; no archive line, no buffer, no ack, no buttons.
@@ -2596,7 +2623,7 @@ async function handleInbound(
   // relaying as chat. The sender is already gate()-approved at this point
   // (non-allowlisted senders were dropped above), so we trust the reply.
   // Never in a team group: with requireMention:false a member's plain «yes xxxxx» would approve a tool call.
-  const permMatch = isTeamGroup(access.groups[chat_id]) ? null : PERMISSION_REPLY_RE.exec(text)
+  const permMatch = isTeamGroup(access.groups[chat_id]) ? null : PERMISSION_REPLY_RE.exec(rawText)
   if (permMatch) {
     void mcp.notification({
       method: 'notifications/claude/channel/permission',
@@ -2842,6 +2869,7 @@ async function handleInbound(
       const author = voiceAuthor({ from: ctx.from, forwardOrigin: ctx.message?.forward_origin }, ownerId)
       const lang = 'auto' // every author (D-1191, owner tg 54696); the config language is for TTS only
       const timeoutMs = whisperTimeoutMs(attachment.duration ?? 0)
+      const caption = ownTextWithLinks(ctx.message)
       const fileId = attachment.file_id
       const sizeHint = attachment.size
       const voiceLogNotice = (reason: string) =>
@@ -2872,7 +2900,7 @@ async function handleInbound(
         run: (audioPath, extraArgs, signal) => runTranscribeCmd(TRANSCRIBE_CMD!, audioPath, lang, { timeoutMs, extraArgs, signal }),
       })
       const envelope = await withTimeout(
-        deliverVoiceTranscript(TRANSCRIBE_CMD != null, ctx.message?.caption, author, {
+        deliverVoiceTranscript(TRANSCRIBE_CMD != null, caption, author, {
           journal,
           download: () => voiceDownload.first(journal),
           transcribe: voiceTranscribe,
@@ -2891,7 +2919,7 @@ async function handleInbound(
           envelopeTimedOut = true
           voiceLogNotice(`voice envelope timed out after ${voiceEnvelopeMs(timeoutMs)}ms`)
         },
-      ).catch(() => voicePlaceholder(ctx.message?.caption, author))
+      ).catch(() => voicePlaceholder(caption, author))
       const deliveredBridge = envelope.meta.transcript_source === 'bridge'
       // Fail-open: voiceLog never throws; the extra try keeps even a bug here off the delivery path.
       try {
@@ -2916,7 +2944,6 @@ async function handleInbound(
         msgId != null &&
         lateFetchWanted({ cmdConfigured: TRANSCRIBE_CMD != null, deliveredBridge, timedOut: envelopeTimedOut, journal })
       ) {
-        const caption = ctx.message?.caption
         lateCandidate = {
           chat: chat_id,
           msg: msgId,
@@ -2930,12 +2957,12 @@ async function handleInbound(
           download: voiceDownload.late,
           transcribe: voiceTranscribe,
           onLate: (late, lateS) =>
-            emitDirect(late.text, { ...baseMeta, ...late.meta, voice_late_s: String(lateS) }),
+            emitDirect(withButtons(ctx.message, late.text), { ...baseMeta, ...late.meta, voice_late_s: String(lateS) }),
           onLost: () =>
-            emitDirect(caption ?? '(voice message)', { ...baseMeta, ...voiceAuthorMeta(author), voice_lost: '1' }),
+            emitDirect(withButtons(ctx.message, caption ?? '(voice message)'), { ...baseMeta, ...voiceAuthorMeta(author), voice_lost: '1' }),
         }
       }
-      bodyText = envelope.text
+      bodyText = withButtons(ctx.message, envelope.text)
       voiceMeta = envelope.meta
     } else if (downloadImage) {
       imagePath = await withTimeout(

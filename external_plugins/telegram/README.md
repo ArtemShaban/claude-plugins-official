@@ -85,7 +85,7 @@ A send whose outcome is unknown (HTTP 5xx, a network error, a timeout: Telegram 
 never sent a second time by the plugin: no plain-text retry, no chunks after a table, no text + voice pair after a voice
 with a caption. `reply` then returns an error that says so, names the ids of the parts already delivered and tells the
 agent to ask the person before sending again; `edit_message` returns the plain error. Any other failure (a refused
-markup: HTTP 400) keeps those fallbacks. The scripted first talk still repeats its own screens. One rule:
+markup: HTTP 400) keeps those fallbacks, except an edit to a table: it has none, the old message stays. The scripted first talk still repeats its own screens. One rule:
 `isUnknownOutcome` in `chat-store.ts`.
 
 The plugin sends no typing indicator on receipt; in this fork "typing…" is driven from outside the plugin.
@@ -137,6 +137,14 @@ Refused together with `yes_no`, `buttons`, `checklist`, `files`, `voice`, `as_ow
 arrives as the same reaction envelope with `reaction_added` ✅, `via="button"` and the label in `reaction_label` — never
 👍, so «done» can never pass as «yes» — and the button turns into an inert «✅ <label>».
 ✅ is not a reaction a person can set by hand (Bot API `ReactionTypeEmoji` list).
+
+The plugin puts this button itself (`hand-step.ts`; «Готово» / «Done» / «Selesai» by config `user.language`) when
+`reply` came without one and the text hands the person a step: a terminal or bot command alone in a code block or
+alone on its line in backticks, or a bare address with `authorize` in it alone on its line. The result then says
+`+done button «…», put by the plugin`. It does not when the text next to the command holds it back («do not run»,
+«only if …», a rollback line; ru / en / id), when the message is only the command, when it holds a 👍, in a group,
+where no press could count, with the switch off, or next to `yes_no`, `buttons`, `checklist`, `files`, `voice`,
+`as_owner_to`. Nothing is ever held back or refused for it. A step told in plain words is not seen: pass `done_button`.
 
 ## First talk of a new install (this fork)
 

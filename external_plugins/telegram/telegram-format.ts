@@ -144,8 +144,8 @@ function processBlocks(escapedText: string): string {
       continue
     }
 
-    // Horizontal rule.
-    if (/^(-{3,}|\*{3,}|_{3,})\s*$/.test(line)) {
+    // Horizontal rule. Not `___`: that is a blank to fill in (see processInline).
+    if (/^(-{3,}|\*{3,})\s*$/.test(line)) {
       out.push('──────────')
       i++
       continue
@@ -168,6 +168,16 @@ function processBlocks(escapedText: string): string {
   return out.join('\n')
 }
 
+// Underscores are also blanks to fill in («в ___. Спален: ___.», «__.__.____»), and those stay as written: a run of 3+
+// is never a delimiter, and a delimiter hugs its text — no space or closing punctuation right after the opening one,
+// no space right before the closing one.
+const BEFORE_OPEN = String.raw`(?<![\p{L}\p{N}_])`
+const AFTER_OPEN = String.raw`(?![\s_.,;:!?"\/\-\p{Pf}\p{Pe}])`
+const BEFORE_CLOSE = String.raw`(?<![\s_])`
+const AFTER_CLOSE = String.raw`(?![\p{L}\p{N}_])`
+const UNDERSCORE_BOLD_RE = new RegExp(`${BEFORE_OPEN}__${AFTER_OPEN}([\\s\\S]+?)${BEFORE_CLOSE}__${AFTER_CLOSE}`, 'gu')
+const UNDERSCORE_ITALIC_RE = new RegExp(`${BEFORE_OPEN}_${AFTER_OPEN}([^_\\n]+?)${BEFORE_CLOSE}_${AFTER_CLOSE}`, 'gu')
+
 /** Inline emphasis pass: strikethrough, bold, italic. Links are handled
  * separately (and BEFORE this runs on the outer text) so a URL containing
  * '_' or '*' can never be misread as an emphasis delimiter. */
@@ -178,9 +188,9 @@ function processInline(text: string): string {
   // Underscore bold/italic require a non-word boundary on both sides so
   // snake_case_identifiers outside code spans aren't torn into emphasis
   // (CommonMark's "intraword emphasis" rule for '_').
-  out = out.replace(/(?<![\w])__([\s\S]+?)__(?![\w])/g, '<b>$1</b>')
+  out = out.replace(UNDERSCORE_BOLD_RE, '<b>$1</b>')
   out = out.replace(/\*([^*\n]+?)\*/g, '<i>$1</i>')
-  out = out.replace(/(?<![\w])_([^_\n]+?)_(?![\w])/g, '<i>$1</i>')
+  out = out.replace(UNDERSCORE_ITALIC_RE, '<i>$1</i>')
   return out
 }
 

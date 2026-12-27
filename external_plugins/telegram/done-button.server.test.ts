@@ -883,3 +883,149 @@ describe('edit_message keeps the inline buttons (tg-edit-buttons)', () => {
     expect(e.text).toBe(`edited (id: ${perm.message_id})`)
   })
 })
+
+// ── The plugin puts «Готово» itself under a step for his hands (hand-step.ts) ────────────────────────────────
+// Spec sam-data dev/specs/2026-12-25-done-button-guard-spec.md К1-К7; owner tg 63859. Every text is invented.
+describe('reply puts «Готово» itself under a step for his hands (hand-step)', () => {
+  const STEP = 'Запусти на маке:\n```\nbrew upgrade demo-tool\n```'
+  const AUTO = ' +done button «Done», put by the plugin: the text asks for a step by hand; next time pass done_button yourself'
+  const PLAIN = /^sent (\(id: \d+\)|\d+ parts \(ids: [\d, ]+\))$/
+  const kb = (label: string) => ({ inline_keyboard: [[{ text: label, callback_data: 'yn:d' }]] })
+  const setLang = (language?: string) =>
+    writeFileSync(
+      join(dir, 'Workspace', 'ClaudeProjects', 'sam-data', 'config.json'),
+      JSON.stringify({ user: { telegram_chat_id: String(OWNER), ...(language ? { language } : {}) } }),
+    )
+  const markups = (sent: any[]) => sent.map(s => s.reply_markup ?? null)
+  const lastOf = (sent: any[]) => markups(sent).at(-1)
+  const expectPlain = (r: { text: string; sent: any[] }) => {
+    expect(r.text).toMatch(PLAIN)
+    expect(r.sent.length).toBeGreaterThanOrEqual(1)
+    for (const m of markups(r.sent)) expect(m).toBeNull()
+  }
+
+  for (const [name, text] of [
+    ['К1 a caption and a terminal command', STEP],
+    ['К2 two steps and a bare sign-in address', 'Нужен твой вход.\n\n1 - Открой и нажми Authorize:\n\nhttps://login.example.com/oauth/authorize?client=demo\n\n2 - Код пришли сюда'],
+    ['К3 a bot command alone on its line', 'Отправь это боту:\n`/restart_demo`'],
+    ['К3 a command under a step number', 'Два шага:\n1. `cd /tmp/demo`\n2. Скажи, что вышло'],
+    ['К3 a live command and a rollback line', `${STEP}\n\nОткат, только если я молчу:\n\`\`\`\nbrew switch demo-tool 1\n\`\`\``],
+    ['К3 not the earlier line, this one now', 'Прошлую не запускай, запусти эту сейчас:\n```\nbrew upgrade demo-tool\n```'],
+  ] as const) {
+    test(`${name} → one button on the LAST part; the result says the plugin put it`, async () => {
+      setSwitch(true)
+      const r = await reply({ text })
+      expect(r.isError, r.text + stderr.slice(-1000)).toBe(false)
+      expect(r.text).toMatch(/^sent (\(id: \d+\)|\d+ parts \(ids: [\d, ]+\)) \+done button /)
+      expect(r.text.endsWith(AUTO), r.text).toBe(true)
+      expect(markups(r.sent)).toEqual([...r.sent.slice(1).map(() => null), kb('Done')])
+    })
+  }
+
+  for (const [name, text] of [
+    ['a ban right after the command', `${STEP}\nПока её не запускай.`],
+    ['only the command', '```\nbrew upgrade demo-tool\n```'],
+    ['his 👍 is asked for', `Поставь 👍. ${STEP}`],
+    ['a plain bare link', 'Статья:\n\nhttps://example.com/a'],
+  ] as const) {
+    test(`К4 ${name} → no button, the plain result`, async () => {
+      setSwitch(true)
+      expectPlain(await reply({ text }))
+    })
+  }
+
+  test('К5 yes_no, buttons, done_button, checklist → their own keyboard and result, nothing added', async () => {
+    setSwitch(true)
+    const yn = await reply({ text: STEP, yes_no: true })
+    expect(yn.text).toMatch(/\) \+yes\/no buttons$/)
+    expect(lastOf(yn.sent)).toEqual({ inline_keyboard: [[{ text: 'Yes', callback_data: 'yn:y' }, { text: 'No', callback_data: 'yn:n' }]] })
+    const bt = await reply({ text: STEP, buttons: ['Утром'] })
+    expect(bt.text).toMatch(/\) \+buttons$/)
+    expect(lastOf(bt.sent)).toEqual({ inline_keyboard: [[{ text: 'Утром', callback_data: 'yn:1' }]] })
+    const dn = await reply({ text: STEP, done_button: 'Запустил' })
+    expect(dn.text).toMatch(/\) \+done button$/)
+    expect(lastOf(dn.sent)).toEqual(kb('Запустил'))
+    const cl = await reply({ text: STEP, checklist: ['a', 'b'] })
+    expect(cl.text).toMatch(/^sent checklist \(id: \d+, 2 items\)$/)
+    expect(JSON.stringify(markups(cl.sent))).not.toContain('yn:d')
+  })
+
+  test('К5 files, voice → sent as before, no button', async () => {
+    setSwitch(true)
+    const file = join(dir, 'note.txt')
+    writeFileSync(file, 'x')
+    for (const extra of [{ files: [file] }, { voice: true }]) {
+      const r = await reply({ text: STEP, ...extra })
+      expect(r.isError, r.text).toBe(false)
+      expect(r.text).toMatch(/^sent /)
+      expect(r.text).not.toContain('done button')
+      for (const m of markups(r.sent)) expect(m).toBeNull()
+    }
+  })
+
+  test('К5 as_owner_to → the secretary path answers, no button', async () => {
+    setSwitch(true)
+    const r = await reply({ text: STEP, as_owner_to: '123456' })
+    expect(r.text).not.toContain('done button')
+    expect(JSON.stringify(r.sent)).not.toContain('yn:d')
+  })
+
+  for (const [name, chat] of [['a group', G_OPEN], ["another allowed person's DM", OTHER]] as const) {
+    test(`К6 ${name} → no button, the plain result`, async () => {
+      setSwitch(true)
+      expectPlain(await reply({ chat_id: String(chat), text: STEP }))
+    })
+  }
+
+  test('К6 a team group → no button, the plain result', async () => {
+    setSwitch(true)
+    const file = join(stateDirG, 'access.json')
+    const orig = readFileSync(file, 'utf8')
+    const access = JSON.parse(orig)
+    access.groups[String(G_OPEN)].team = true
+    writeFileSync(file, JSON.stringify(access))
+    try {
+      expectPlain(await reply({ chat_id: String(G_OPEN), text: STEP }))
+    } finally {
+      writeFileSync(file, orig)
+    }
+  })
+
+  test('К6 the switch off → no button, the plain result', async () => {
+    setSwitch(false)
+    try {
+      expectPlain(await reply({ text: STEP }))
+    } finally {
+      setSwitch(true)
+    }
+  })
+
+  for (const [lang, label] of [['ru', 'Готово'], ['en', 'Done'], ['id', 'Selesai']] as const) {
+    test(`К7 language ${lang} → «${label}»; the press arrives as ✅, via="button", with this label`, async () => {
+      setSwitch(true)
+      setLang(lang)
+      try {
+        const r = await reply({ text: STEP })
+        const last = r.sent.at(-1)
+        expect(last.reply_markup).toEqual(kb(label))
+        expect(r.text).toContain(` +done button «${label}», put by the plugin`)
+        const p = await pressE2E(OWNER, { id: OWNER, type: 'private' }, 'yn:d', last.reply_markup.inline_keyboard, last.message_id)
+        const press = p.notes.filter(n => n.meta?.via === 'button')
+        expect(press.length).toBe(1)
+        expect(press[0].meta).toMatchObject({ event: 'reaction', message_id: String(last.message_id), reaction_added: '✅', reaction_label: label, via: 'button' })
+      } finally {
+        setLang()
+      }
+    })
+  }
+
+  test('the queue keyboard gives way to the button, as with done_button', async () => {
+    setSwitch(true)
+    setQueue(true)
+    try {
+      expect(lastOf((await reply({ text: STEP })).sent)).toEqual(kb('Done'))
+    } finally {
+      setQueue('absent')
+    }
+  })
+})

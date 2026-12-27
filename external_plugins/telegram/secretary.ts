@@ -44,6 +44,7 @@
 
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'fs'
 import { join } from 'path'
+import { messageText } from './message-links'
 import { appendArchive, archiveFilePath, type ArchiveLine } from './tg-archive'
 import { samDataDir, serialize } from './voice-delivery'
 
@@ -116,6 +117,9 @@ export type BusinessMessage = {
   from?: { id: number; username?: string }
   text?: string
   caption?: string
+  entities?: readonly unknown[]
+  caption_entities?: readonly unknown[]
+  reply_markup?: { inline_keyboard?: unknown }
   photo?: { file_id: string }[]
   document?: { file_id: string; file_name?: string }
   voice?: { file_id: string }
@@ -219,8 +223,13 @@ export function saveSecretaryState(home: string, state: SecretaryState): void {
 
 // ── inbound helpers ──────────────────────────────────────────────────────
 
-/** Kind / text label / file id — the same labels the plugin's message:* handlers use. */
+/** Kind / text label / file id — the same labels and links (message-links.ts) the plugin's message:* handlers give. */
 export function labelOf(m: BusinessMessage): { kind: string; text: string; file_id?: string } {
+  const label = plainLabelOf(m)
+  return { ...label, text: messageText(m, label.text) }
+}
+
+function plainLabelOf(m: BusinessMessage): { kind: string; text: string; file_id?: string } {
   if (m.text != null) return { kind: 'text', text: m.text }
   if (m.photo?.length) return { kind: 'photo', text: m.caption ?? '(photo)', file_id: m.photo[m.photo.length - 1].file_id }
   if (m.document) return { kind: 'document', text: m.caption ?? `(document: ${m.document.file_name ?? 'file'})`, file_id: m.document.file_id }

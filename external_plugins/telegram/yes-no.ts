@@ -225,6 +225,9 @@ export function parseYesNoData(data: string): Choice | 'x' | null {
 export const SUFFIX_ON = ' +yes/no buttons'
 export const SUFFIX_OFF = ' — yes/no buttons are off on this install; the answer comes by 👍/👎 or text'
 export const SUFFIX_DONE_ON = ' +done button'
+// The plugin put the button itself (hand-step.ts). Keeps the words «+done button»: the reply counters read them.
+export const suffixDoneAuto = (label: string): string =>
+  `${SUFFIX_DONE_ON} «${label}», put by the plugin: the text asks for a step by hand; next time pass done_button yourself`
 export const SUFFIX_DONE_OFF = ' — button off, answer by text'
 export const SUFFIX_BUTTONS_ON = ' +buttons'
 // The labels are nowhere on the screen then: a text that only asks «which?» leaves the person without the options.

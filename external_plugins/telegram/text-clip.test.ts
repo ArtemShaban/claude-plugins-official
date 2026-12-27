@@ -54,7 +54,7 @@ describe('server.ts wiring', () => {
   test('no reply snippet is cut with a raw .slice(0, 300)', () => {
     expect(src).not.toMatch(/\?\.slice\(0, 300\)/)
     expect(archiveSrc).not.toMatch(/\?\.slice\(0, 300\)/)
-    expect(archiveSrc).toContain('clipUtf16(safeName(repliedTo.text ?? repliedTo.caption), 300)')
+    expect(archiveSrc).toContain('safeName(ownTextWithLinks(repliedTo, 300))') // cuts through clipUtf16 (message-links.test.ts)
     expect(archiveSrc).toContain('clipUtf16(safeName(msg?.quote?.text), 300)')
   })
 

@@ -81,12 +81,12 @@ function isMessage(r: unknown): r is Msg {
 }
 
 /**
- * A rich message (sendRichMessage, Bot API 10.1) comes back with `rich_message` blocks and no text, which labelOf
- * calls «(unsupported message)». Its archive text is what the agent wrote (remembered below), else the html we sent
- * (tables spec 2026-12-09 §2 item 5): the label of the send, or undefined for every other call.
+ * A rich message (sendRichMessage, or editMessageText with `rich_message`; Bot API 10.1) comes back with
+ * `rich_message` blocks and no text, which labelOf calls «(unsupported message)». Its archive text is what the agent wrote (remembered below), else the html we sent
+ * (tables spec 2026-12-09 §2 item 5): the label of the rich call, or undefined for every other call.
  */
 function richSendLabel(method: string, payload: unknown): { kind: string; text: string } | undefined {
-  if (method !== 'sendRichMessage') return undefined
+  if (method !== 'sendRichMessage' && method !== 'editMessageText') return undefined
   const rich = (payload as { rich_message?: { html?: unknown } } | null)?.rich_message
   const html = rich?.html
   if (typeof html !== 'string') return undefined
@@ -95,7 +95,7 @@ function richSendLabel(method: string, payload: unknown): { kind: string; text: 
 
 /**
  * The reply tool sends OUR html (markdownToTelegramHtml rich mode); the archive keeps what the agent wrote.
- * Keyed by the very `rich_message` object handed to sendRichMessage (grammY passes it through to this transformer).
+ * Keyed by the very `rich_message` object handed to the API call (grammY passes it through to this transformer).
  */
 const richOriginal = new WeakMap<object, string>()
 export function rememberRichOriginal(richMessage: object, original: string): void {
