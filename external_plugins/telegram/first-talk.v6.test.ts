@@ -334,7 +334,28 @@ describe.each(FILES)('%s', (_file, data) => {
     })
   })
 
+  test('the session ends the questions as his own task comes in: no hand-over attributes on it', async () => {
+    let end: (() => void) | undefined
+    const w = await at(data, 'S6', { over: { beforeStateWrite: () => end?.() } })
+    const read = w.state()
+    end = () => {
+      end = undefined
+      writeFileSync(`${statePathOf(w.at.home)}.session`, JSON.stringify({ ...read, step: 'done' }))
+      renameSync(`${statePathOf(w.at.home)}.session`, statePathOf(w.at.home))
+    }
+    expect(await w.say('find me a dentist')).toBeNull()
+    expect([w.events, w.state().step, w.talk.active()]).toEqual([[], 'done', false])
+  })
+
   describe('a reply is matched to what the session had (reply-attribution)', () => {
+    test('a question nobody answered long ago does not count for a later story', async () => {
+      const w = await at(data, 'S2-data', { over: { storyWaitMs: 60 } })
+      await w.say('is that so?')
+      await wait(90)
+      await w.press('next')
+      await w.say('I build a house')
+      expect(w.state().story).toMatchObject({ parts: 1 })
+    })
     test('two messages of the story before the first answer: it opens nothing, the second one does', async () => {
       const w = await at(data, 'listen')
       const n = shown(w).length
