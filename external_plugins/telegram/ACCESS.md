@@ -172,9 +172,20 @@ everyone-may-wake.
 When somebody new may give tasks in a group (`people` of a team group, `allowFrom`
 of an ordinary one, empty = everyone), the plugin itself writes one line into the
 owner's DM within seconds, whoever changed the list and however. Taking a right
-away is silent. The rights already seen and the lines not sent yet are in
-`people-told.json` in the state folder; without this file the ordinary groups that
-are already configured are taken as known.
+away is silent.
+
+- **Never «somebody new»:** the owner and the co-owners, in either kind of group.
+- **To whom:** the owner the plugin obeys — the lock's `ownerChatId`; without a lock
+  the `user.telegram_chat_id` read at start, while `config.json` still names the
+  same id and the top-level `allowFrom` has it. Otherwise the line waits; after a
+  confirmed change of the owner and a restart it goes to the new one.
+- **One attempt when the outcome is unknown** (5xx, a timeout, a restart during the
+  send): the line is not repeated and may be lost. A refused one is tried again in a
+  minute, and so is one whose group title Telegram did not answer about.
+- **`people-told.json`** in the state folder: the rights already seen and the lines
+  not yet handed to Telegram, ids only. Without this file the start of the server
+  takes the ordinary groups as they are at that moment as known, silently; `people`
+  of a team group are told.
 
 ## Mention detection
 

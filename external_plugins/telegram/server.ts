@@ -1037,10 +1037,13 @@ const peopleNotice = createPeopleNotice({
       const lock = readLockedAccess()
       return lock.ok ? { groups: lock.access.groups, owner: lock.ownerChatId, coOwners } : undefined
     }
-    // The owner as config.json names them now, and only when this bot already talks to them.
-    const access = loadAccess()
-    const id = userVoiceConfig(homedir()).chatId
-    return { groups: access.groups, owner: id != null && access.allowFrom.includes(id) ? id : undefined, coOwners }
+    return { groups: loadAccess().groups, owner: OWNER_TG_ID, coOwners }
+  },
+  // The owner the whole plugin obeys. Normal list: only while config.json still names them and this bot talks to them.
+  owner: () => {
+    const id = voiceOwnerId()
+    if (readLockedAccess || id == null) return id
+    return userVoiceConfig(homedir()).chatId === id && loadAccess().allowFrom.includes(id) ? id : undefined
   },
   lang: () => uiLangOf(homedir()),
   title: async chat => (await bot.api.getChat(chat)).title,

@@ -4,11 +4,14 @@
  * changed the list or how. Nothing to press.
  *
  * Two steps, so that a send that failed never hides the next change: observe() compares the rights with the known ones
- * on every tick and queues a line per change; each line is then sent on its own schedule.
+ * at the start of the process and on every tick, and queues a line per change; each line then goes on its own schedule.
  *
  * STATE_DIR/people-told.json = {groups: {"<chat>": "all" | ["<id>", …]}, waiting: [{chat, people}]}: the rights already
- * seen and the lines not sent yet. Read once, at start. No file or a broken one = the first start: the rights of
- * ordinary groups are taken as known (they are older than this file), `people` of a team group are told.
+ * seen and the lines not yet handed to Telegram. Read once, at start. No file or a broken one = the first start: the
+ * rights ordinary groups have at that moment are taken as known, `people` of a team group are told.
+ *
+ * A line leaves the file right before its send, so a restart never repeats it; a refused one is put back. It is sent
+ * only after Telegram has answered about the group's title: with no connection it waits instead of being lost.
  */
 import { mkdirSync, readFileSync, renameSync, writeFileSync } from 'fs'
 import { dirname } from 'path'
@@ -25,12 +28,12 @@ const MAX_NAMES = 5
 const TEXTS: Record<UiLang, { all: (group: string) => string; some: (group: string, who: string) => string; more: string }> = {
   ru: {
     all: g => `Группа «${g}»: задания теперь дают все. Это не ты? Напиши мне`,
-    some: (g, who) => `Группа «${g}»: кто ещё теперь даёт задания: ${who}. Это не ты? Напиши мне`,
+    some: (g, who) => `Группа «${g}»: задания теперь дают и другие: ${who}. Это не ты? Напиши мне`,
     more: 'и ещё',
   },
   en: {
-    all: g => `Group “${g}”: everyone can give me tasks now. Wasn't it you? Write to me`,
-    some: (g, who) => `Group “${g}”: who else can give me tasks now: ${who}. Wasn't it you? Write to me`,
+    all: g => `Group “${g}”: everyone can give me tasks now. Not you? Message me`,
+    some: (g, who) => `Group “${g}”: more people can give me tasks now: ${who}. Not you? Message me`,
     more: 'and more:',
   },
   id: {
@@ -65,6 +68,8 @@ export type PeopleNoticeDeps = {
   file: string
   /** undefined = the list is not readable now, nothing is concluded from it. */
   snapshot: () => AccessSnapshot | undefined
+  /** The owner in force at this moment, asked right before a send; undefined = nobody may get the line now. */
+  owner: () => string | undefined
   lang: () => UiLang
   /** From Telegram itself, never from a file; may reject. */
   title: (chat: string) => Promise<string | undefined>
@@ -77,7 +82,7 @@ export type PeopleNoticeDeps = {
 /** A person's id, i.e. their private chat with the bot; a group's id is negative. */
 const PRIVATE_CHAT = /^[1-9][0-9]{4,19}$/
 
-type Waiting = { chat: string; people: People; retryAt: number; sending?: true }
+type Waiting = { chat: string; people: People; retryAt: number; preparing?: true }
 
 export function createPeopleNotice(deps: PeopleNoticeDeps): { tick: () => Promise<void> } {
   const now = deps.now ?? Date.now
@@ -127,42 +132,69 @@ export function createPeopleNotice(deps: PeopleNoticeDeps): { tick: () => Promis
     if (changed) save()
   }
 
-  const ask = (p: Promise<string | undefined>) => p.catch(() => undefined)
+  /** The group's title, or its number when Telegram refuses to name it (4xx). No answer at all → throws. */
+  async function titleOf(chat: string): Promise<string> {
+    try {
+      return (await deps.title(chat)) || chat
+    } catch (err) {
+      if ((err as Error)?.name === 'GrammyError' && !isUnknownOutcome(err)) return chat
+      throw err
+    }
+  }
+
+  function later(w: Waiting, err: unknown): void {
+    w.retryAt = now() + RETRY_MS
+    deps.log(`telegram channel: a group's new people are not told to the owner yet, next try in a minute: ${err}`)
+  }
 
   async function deliver(w: Waiting): Promise<void> {
-    w.sending = true
+    let owner: string | undefined
+    let text: string
+    w.preparing = true
     try {
+      const title = await titleOf(w.chat)
       const who = w.people === 'all'
         ? w.people
-        : await Promise.all(w.people.slice(0, MAX_NAMES).map(async id => (await ask(deps.name(w.chat, id))) || `id ${id}`))
-      const title = (await ask(deps.title(w.chat))) || w.chat
-      // Read here, with nothing awaited before the send: whoever is the owner at this moment, in their own private chat.
-      const owner = deps.snapshot()?.owner
+        : await Promise.all(w.people.slice(0, MAX_NAMES).map(async id => (await deps.name(w.chat, id).catch(() => undefined)) || `id ${id}`))
+      text = noticeText(deps.lang(), title, who, w.people.length)
+      // From here to the send nothing is awaited: it goes to whoever is the owner now, in their own private chat.
+      owner = deps.owner()
       if (!owner || !PRIVATE_CHAT.test(owner)) throw new Error('the owner has no known private chat')
-      await deps.send(owner, noticeText(deps.lang(), title, who, w.people.length))
     } catch (err) {
-      // Telegram may have delivered it all the same: never sent a second time (README, «A send whose outcome is unknown»).
-      if (!isUnknownOutcome(err)) {
-        w.sending = undefined
-        w.retryAt = now() + RETRY_MS
-        deps.log(`telegram channel: a group's new people are not told to the owner yet, next try in a minute: ${err}`)
-        return
-      }
-      deps.log(`telegram channel: a group's new people: the line may or may not have reached the owner, not sent again: ${err}`)
+      return later(w, err)
+    } finally {
+      w.preparing = undefined
     }
     waiting = waiting.filter(x => x !== w)
     save()
+    try {
+      await deps.send(owner, text)
+    } catch (err) {
+      // Telegram may have delivered it all the same: never sent a second time (README, «A send whose outcome is unknown»).
+      if (isUnknownOutcome(err)) {
+        deps.log(`telegram channel: a group's new people: the line may or may not have reached the owner, not sent again: ${err}`)
+        return
+      }
+      later(w, err)
+      waiting.push(w)
+      save()
+    }
   }
+
+  function check(): void {
+    try {
+      observe()
+    } catch (err) {
+      deps.log(`telegram channel: the groups' people not checked: ${err}`)
+    }
+  }
+  check()
 
   return {
     /** Never throws. Resolves when the lines due now are sent or put off. */
     async tick(): Promise<void> {
-      try {
-        observe()
-      } catch (err) {
-        deps.log(`telegram channel: the groups' people not checked: ${err}`)
-      }
-      await Promise.all(waiting.filter(w => !w.sending && w.retryAt <= now()).map(deliver))
+      check()
+      await Promise.all(waiting.filter(w => !w.preparing && w.retryAt <= now()).map(deliver))
     },
   }
 }

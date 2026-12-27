@@ -23,6 +23,9 @@ let sendFails: Error | undefined
 let attempts: number
 let onName: (() => void) | undefined
 let owner: string | undefined
+let titleFails: Error | undefined
+let titles: number
+let onSend: (() => void) | undefined
 
 beforeEach(() => {
   file = join(root, `told-${n++}.json`)
@@ -34,20 +37,24 @@ beforeEach(() => {
   attempts = 0
   onName = undefined
   owner = OWNER
+  titleFails = undefined
+  titles = 0
+  onSend = undefined
 })
 const start = () => createPeopleNotice({
   file,
   snapshot: () => groups && { groups, owner, coOwners: new Set([CO]) },
+  owner: () => owner,
   lang: () => 'ru',
-  title: async () => 'Работа',
+  title: async () => { titles++; if (titleFails) throw titleFails; return 'Работа' },
   name: async (_c, u) => { onName?.(); if (!NAMES[u]) throw new Error('user not found'); return NAMES[u] },
-  send: async (to, text) => { attempts++; if (sendFails) throw sendFails; sent.push([to, text]) },
+  send: async (to, text) => { attempts++; onSend?.(); if (sendFails) throw sendFails; sent.push([to, text]) },
   log: l => logs.push(l),
   now: () => time,
 })
 const team = (people?: unknown) => ({ [G]: { team: true, allowFrom: ['none'], ...(people === undefined ? {} : { people }) } })
 const ALL = 'Группа «Работа»: задания теперь дают все. Это не ты? Напиши мне'
-const some = (who: string) => `Группа «Работа»: кто ещё теперь даёт задания: ${who}. Это не ты? Напиши мне`
+const some = (who: string) => `Группа «Работа»: задания теперь дают и другие: ${who}. Это не ты? Напиши мне`
 /** The list goes through these states, one tick each → the lines sent after each. */
 async function walk(states: unknown[], p = start()): Promise<string[][]> {
   const out: string[][] = []
@@ -123,6 +130,13 @@ describe('an ordinary group gives the right by allowFrom', () => {
     await p.tick()
     expect(sent.map(s => s[1])).toEqual([some('Анна')])
     expect(JSON.parse(readFileSync(file, 'utf8')).groups).toEqual({ [G]: 'all', '-2': ['5'] })
+  })
+  test('the first reading is at the start: a right given before the first tick is told', async () => {
+    groups = plain([OWNER])
+    const p = start()
+    groups = plain([])
+    await p.tick()
+    expect(sent.map(s => s[1])).toEqual([ALL])
   })
   test('nothing configured at the first start: a group added while it was down is told', async () => {
     await start().tick()
@@ -220,10 +234,43 @@ describe('nothing is lost, nothing is sent twice', () => {
     time = 60_000
     expect(await walk([undefined], p)).toEqual([[some('Анна')]])
   })
+  test('the line is out of the file when it is sent, and back in it after a refusal', async () => {
+    const waiting = () => JSON.parse(readFileSync(file, 'utf8')).waiting
+    let atSend: unknown
+    onSend = () => { atSend = waiting() }
+    sendFails = refused
+    await walk(['all'])
+    expect([atSend, waiting()]).toEqual([[], [{ chat: G, people: 'all' }]])
+  })
+  test('the file cannot be written → the line still goes, once', async () => {
+    file = join(root, 'told-0.json', 'under-a-file.json')
+    writeFileSync(join(root, 'told-0.json'), '{}')
+    expect(await walk(['all', 'all'])).toEqual([[ALL], []])
+    expect(logs.join()).toContain('not written')
+  })
+  const down = Object.assign(new Error("Network request for 'getChat' failed!"), { name: 'HttpError', error: { code: 'ConnectionRefused' } })
+  for (const [what, err] of [['504', gateway], ['could not connect', down]] as const) {
+    test(`no answer about the title (${what}) → nothing sent, again after a minute`, async () => {
+      const p = start()
+      titleFails = err
+      await walk(['all'], p)
+      titleFails = undefined
+      time = 59_000
+      await p.tick()
+      expect([titles, attempts]).toEqual([1, 0])
+      time = 60_000
+      await p.tick()
+      expect(sent).toEqual([[OWNER, ALL]])
+    })
+  }
+  test('the title refused → the number of the group', async () => {
+    titleFails = refused
+    expect(await walk(['all'])).toEqual([[ALL.replace('Работа', G)]])
+  })
   test('a send that hangs does not stop the watch', async () => {
     let free = () => {}
     const p = createPeopleNotice({
-      file, snapshot: () => ({ groups: groups!, owner, coOwners: new Set() }), lang: () => 'ru', title: async () => 'Работа',
+      file, snapshot: () => ({ groups: groups!, owner, coOwners: new Set() }), owner: () => owner, lang: () => 'ru', title: async () => 'Работа',
       name: async (_c, u) => NAMES[u], log: l => logs.push(l),
       send: (to, text) => new Promise<void>(r => { attempts++; if (attempts === 1) free = r; else { sent.push([to, text]); r() } }),
     })
@@ -267,9 +314,10 @@ describe('the words', () => {
     expect(await walk([['5', '6', '7', '8', '9', '10', '11']])).toEqual([[some('Анна, Пётр, id 7, id 8, id 9 и ещё 2')]])
   })
   test('en and id', () => {
-    expect(noticeText('en', 'Work', 'all')).toBe("Group “Work”: everyone can give me tasks now. Wasn't it you? Write to me")
-    expect(noticeText('en', 'Work', ['Ann'])).toBe("Group “Work”: who else can give me tasks now: Ann. Wasn't it you? Write to me")
+    expect(noticeText('en', 'Work', 'all')).toBe("Group “Work”: everyone can give me tasks now. Not you? Message me")
+    expect(noticeText('en', 'Work', ['Ann'])).toBe("Group “Work”: more people can give me tasks now: Ann. Not you? Message me")
     expect(noticeText('id', 'Kerja', 'all')).toBe('Grup “Kerja”: sekarang semua orang bisa memberi saya tugas. Bukan Anda yang mengubahnya? Tulis ke saya')
+    expect(noticeText('id', 'Kerja', ['Ani'])).toBe('Grup “Kerja”: yang sekarang juga bisa memberi saya tugas: Ani. Bukan Anda yang mengubahnya? Tulis ke saya')
     expect(noticeText('id', 'Kerja', ['Ani'], 3)).toContain('tugas: Ani dan lainnya: 2. Bukan')
   })
   test('a title and a name cannot make a link, a mention, a second line or close the quotes', () => {
