@@ -173,16 +173,22 @@ for an answer the script understands; it gets one hand-over at the end.
   (`script` in the state). What it may hold beyond the first: `**bold**`; `typed: "any"` (his words are the answer, whatever
   they are; the same on a `words` screen after a button with `type`) and `typed: "story"`; `ack` (on a button, or on a screen
   for his own words) — the first line of the next question; `when` on a screen or a button (`TalkWhen` in `first-talk.ts`) —
-  buttons with it stand in pairs.
+  buttons with it stand in pairs. On a `words` or `any` screen of it, a button's label with «?» is a question, not the
+  button; «ок» typed where the one button is «next» is that button; a readable rich message is typed text; the words of a
+  voice Telegram hands over late still answer their question while it is open (the session gets them too).
 - **His story:** on a `story` screen his text, voice, photo, file or forward wakes the session with `first_talk="story"`,
-  and so does all he sends until the answer. The bot shows «typing», the next question comes 3 s after the session's `reply`;
-  none in 45 s → it comes by itself, opened by the screen's `late` line.
-- **The session ends the questions itself:** it writes `step: done` into the state (keeping the rest); nothing more is sent.
+  and so does all he sends until the next question. The bot shows «typing»; the next question comes 3 s after the session
+  has sent a `reply` for every message of the story (and one more if it still had a question of his), and never ahead of a
+  message the plugin is still fetching. Fewer replies (one recap for several) → at 45 s from his last message; no reply
+  at all → then too, opened by the screen's `late` line, and the reply that comes after repeats nothing. The wait is in
+  the state (`story`), so a restart keeps it.
+- **The session ends the questions itself:** it writes `step: done` into the state (keeping the rest, by replacing the
+  file); nothing more is sent and no hand-over comes. The plugin writes the state in place, never over that mark.
 - **To the session:** `first_talk_step="<screen>"` on a message the script could not take (a question, a task, a photo, a
   long text) — after the agent's `reply` the open question is asked once more; `first_talk="done"` — the hand-over: an event
   (`event="first_talk"`), or, when he named his own task, the attributes `first_talk_answers` and `first_talk_state` on
-  that very message.
-- **State:** sam-data `state/onboarding/first-talk.json` (step, keys, message ids; no texts). To play it again on a test
+  that very message. A closing Telegram did not take is marked there: `… , its closing did NOT reach him`.
+- **State:** sam-data `state/onboarding/first-talk.json` (step, keys, message ids, the marks of a story wait; no texts). To play it again on a test
   install: write `{"version":1,"step":"S1"}` there and reconnect the plugin. To switch it off everywhere: remove the data file.
 - **Log:** `~/.local/state/sam/first-talk.log` — time, step, event, ms, error class. The greeting: `probe-start`, `allowed`, `sent`,
   `avatar-nudge`, `picture`. The second script: `script:first-talk-v6.json` at the start, `story`, `story-answered` and

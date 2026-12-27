@@ -4,11 +4,11 @@
  * core's real file too, texts, rows and word lists included.
  */
 import { afterEach, describe, expect, test } from 'bun:test'
-import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'fs'
+import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'fs'
 import { dirname, join } from 'path'
 import { env } from 'process'
 import { DATA_NAME, DATA_NAME_V6, logPathOf, statePathOf, type TalkButton, type TalkData } from './first-talk'
-import { OWNER, answerUntil, fakeInstall, fakeTelegram, runTalk, until, type Seen } from './first-talk.fake'
+import { OWNER, answerUntil, fakeInstall, fakeTelegram, refusal, runTalk, until, type Seen } from './first-talk.fake'
 
 type Lang = 'en' | 'ru' | 'id'
 const t = (s: string) => ({ en: s, ru: `ру ${s}`, id: `id ${s}` })
@@ -282,6 +282,258 @@ describe.each(FILES)('%s', (_file, data) => {
     await w.say((data.screens.S4.buttons!.skip.label as { en: string }).en)
     expect(w.state().step).toBe('S6')
   })
+  // ── fix round 1 (sam-data dev/reviews/2026-12-27-onboarding-v6-plugin-review.json) ──
+
+  describe('the session ends the questions while the plugin is busy (session-done-overwritten)', () => {
+    /** As the session writes it (script-v6.md B8): the file as read, `step: done`, put in place by a rename. */
+    const sessionEnds = (home: string, read: object) => {
+      writeFileSync(`${statePathOf(home)}.session`, JSON.stringify({ ...read, step: 'done' }))
+      renameSync(`${statePathOf(home)}.session`, statePathOf(home))
+    }
+    const quiet = async (w: W, sends: number) => {
+      await wait(150)
+      expect([w.tg.seen.length, w.events, w.talk.active(), w.state().step]).toEqual([sends, [], false, 'done'])
+      expect(w.state().done_at).toBeUndefined() // the session's mark, not ours
+    }
+    test('during the closing words on S6t: the answer stays, no hand-over', async () => {
+      const w = await at(data, 'S6t', {}, { S4b: ['week'] })
+      const stale = w.state() // read by the session before he pressed
+      w.tg.slow.sendMessage = 60
+      const n = w.tg.seen.length
+      const p = w.press('ticket')
+      await wait(20)
+      sessionEnds(w.at.home, stale)
+      await p
+      await quiet(w, n + 1) // the closing was on its way already
+      expect(w.state().answers.S6t).toEqual({ key: 'ticket' })
+    })
+    test('between two tries of a send: no further try, no hand-over', async () => {
+      const w = await at(data, 'home', { over: { retryBaseMs: 80 } })
+      w.tg.failSends = [new Error('network down')]
+      const n = w.tg.seen.length
+      const p = w.press('no')
+      await wait(30)
+      sessionEnds(w.at.home, w.state())
+      await p
+      await quiet(w, n)
+      expect(w.state().answers.home).toEqual({ key: 'no' })
+    })
+    // S6 «Skip» writes twice: the answer, then, its closing words out, the end of the talk.
+    test.each([['a question', 'home', 'no', 1, 0], ['the answer on the last screen', 'S6', 'skip', 1, 0], ['the end of the talk', 'S6', 'skip', 2, 1]] as const)('between our read of the file and our write (%s): its mark stays', async (_n, step, key, write, sent) => {
+      let left = 0
+      let end: (() => void) | undefined
+      const w = await at(data, step, { over: { beforeStateWrite: () => { if (--left === 0) end!() } } })
+      const read = w.state()
+      const n = w.tg.seen.length
+      end = () => sessionEnds(w.at.home, read)
+      left = write
+      await w.press(key)
+      expect(left).toBeLessThanOrEqual(0)
+      expect(w.state().answers[step]).toEqual({ key })
+      await quiet(w, n + sent)
+    })
+  })
+
+  describe('a reply is matched to what the session had (reply-attribution)', () => {
+    test('two messages of the story before the first answer: it opens nothing, the second one does', async () => {
+      const w = await at(data, 'listen')
+      const n = shown(w).length
+      await w.say('one')
+      await w.say('two')
+      w.talk.onAgentReply(OWNER)
+      await wait(80)
+      expect(shown(w)).toHaveLength(n)
+      w.talk.onAgentReply(OWNER)
+      await until(() => w.state().open)
+      expect(shown(w)).toHaveLength(n + 1)
+    })
+    test('one answer for both: the question comes at the deadline, without the ready line', async () => {
+      const w = await at(data, 'listen', { over: { storyWaitMs: 150 } })
+      await w.say('one')
+      await w.say('two')
+      w.talk.onAgentReply(OWNER)
+      await until(() => w.state().open)
+      expect(w.last().text).toBe(want(data, 'home', 'en'))
+    })
+    test('a question the session still has: its answer is not the answer to the story told after it', async () => {
+      const w = await at(data, 'S2-data')
+      expect(await w.say('is that so?')).toEqual({ meta: { first_talk_step: 'S2-data' } })
+      await w.press('next')
+      const n = shown(w).length
+      await w.say('I build a house')
+      w.talk.onAgentReply(OWNER)
+      await wait(80)
+      expect(shown(w)).toHaveLength(n)
+      w.talk.onAgentReply(OWNER)
+      await until(() => w.state().open)
+      expect(shown(w)).toHaveLength(n + 1)
+    })
+    test('the recap comes after the time ran out, then the answer to his question: one repeat, after the answer', async () => {
+      const w = await at(data, 'listen', { over: { storyWaitMs: 40 } })
+      await w.say('reports')
+      await until(() => w.state().open)
+      expect(await w.say('what is this for?')).toEqual({ meta: { first_talk_step: 'home' } })
+      const n = shown(w).length
+      w.talk.onAgentReply(OWNER) // the late recap
+      await wait(80)
+      expect(shown(w)).toHaveLength(n)
+      w.talk.onAgentReply(OWNER) // the answer
+      await until(() => shown(w).length === n + 1)
+      await wait(60)
+      expect(shown(w)).toHaveLength(n + 1)
+      expect(w.last().text).toBe(want(data, 'home', 'en'))
+    })
+    test('a message still on its way here when the wait ends goes first', async () => {
+      let chain: Promise<unknown> = Promise.resolve()
+      const behind = (job: () => Promise<void>) => (chain = chain.then(job))
+      const w = await at(data, 'listen', { over: { behindHisMessages: behind } })
+      const n = shown(w).length
+      await w.say('one')
+      let arrived!: () => void
+      chain = new Promise<void>(r => { arrived = r }).then(() => w.say('two', { kind: 'photo' }))
+      w.talk.onAgentReply(OWNER)
+      await wait(80)
+      expect(shown(w)).toHaveLength(n)
+      arrived()
+      await wait(80)
+      expect(shown(w)).toHaveLength(n)
+      w.talk.onAgentReply(OWNER)
+      await until(() => w.state().open)
+      expect(shown(w)).toHaveLength(n + 1)
+    })
+  })
+
+  describe('«pause» twice (pause-reopens-on-pause)', () => {
+    test.each([false, true])('a story and two «пауза», restart between them: %p → no question until «продолжим», then once', async restarted => {
+      const first = await at(data, 'listen', { lang: 'ru' })
+      let w: Pick<W, 'tg' | 'say' | 'talk'> = first
+      await w.say('отчёты')
+      await w.say('Пауза')
+      if (restarted) {
+        const tg = fakeTelegram('Maya')
+        const again = runTalk(first.at, tg)
+        again.talk.begin()
+        await wait(40)
+        w = { tg, ...again }
+      }
+      const n = w.tg.seen.length
+      expect(await w.say('Пауза')).toEqual({ meta: { first_talk_step: first.state().step } })
+      w.talk.onAgentReply(OWNER)
+      await wait(60)
+      expect(w.tg.seen).toHaveLength(n)
+      expect(first.state()).toMatchObject({ open: false, paused: true })
+      expect(await w.say('Продолжим')).toEqual({ consumed: true })
+      expect(w.tg.seen.slice(n).map(m => m.text)).toEqual([want(data, 'home', 'ru')])
+    })
+  })
+
+  describe('a greeting presses nothing (greetings-advance)', () => {
+    test.each(['S1b', 'S2-data'])('%s: greeting, thanks and an emoji keep the screen; «ок», the label and the press go on', async step => {
+      for (const text of ['hi', 'Привет!', 'thanks', 'спасибо', '👍']) {
+        const w = await at(data, step)
+        await w.say(text)
+        expect([text, w.state().step]).toEqual([text, step])
+      }
+      for (const text of ['ok', 'Ок!', (data.screens[step].buttons!.next.label as { en: string }).en]) {
+        const w = await at(data, step)
+        expect(await w.say(text)).toEqual({ consumed: true })
+        expect([text, w.state().step !== step]).toEqual([text, true])
+      }
+      const w = await at(data, step)
+      await w.press('next')
+      expect(w.state().step).not.toBe(step)
+    })
+  })
+
+  describe('what Telegram hands over (v6-input-routing)', () => {
+    test.each(['work', 'home', 'fun'])('%s: a rich message is his typed words', async step => {
+      const w = await at(data, step)
+      if (step === 'home') await w.press('other')
+      expect(await w.say('I rent out bikes', { kind: 'rich_message', msgId: 90 })).toEqual({ consumed: true })
+      expect(w.state().answers[step]).toEqual({ msg: 90 })
+    })
+    test('a rich message on S5 is a story, a forwarded one on «listen» too; unreadable ones are neither', async () => {
+      const s5 = await at(data, 'S5')
+      expect(await s5.say('I build a house', { kind: 'rich_message' })).toMatchObject({ meta: { first_talk: 'story' } })
+      const listen = await at(data, 'listen')
+      expect(await listen.say('(rich_message)', { kind: 'unreadable' })).toEqual({ meta: { first_talk_step: 'listen' } })
+      expect(await listen.say('forwarded report', { kind: 'rich_message', forwarded: true })).toMatchObject({ meta: { first_talk: 'story' } })
+    })
+    const late = (w: W, step: string, text = 'I rent out bikes') =>
+      w.talk.onLateVoice({ chatId: OWNER, fromId: OWNER, private: true, msgId: 91, kind: 'voice', text, transcribed: true, forwarded: false }, step)
+    test.each(['work', 'fun', 'home', 'surf'])('%s: the words of a late transcript answer the question they were said to, once', async step => {
+      const w = await at(data, step)
+      if (step === 'home' || step === 'surf') await w.press('other')
+      expect(await w.say('(voice message)', { kind: 'voice', msgId: 91 })).toEqual({ meta: { first_talk_step: step } })
+      expect(await late(w, step)).toEqual({ consumed: true })
+      expect(w.state().answers[step]).toEqual({ msg: 91 })
+      const after = w.state()
+      expect(await late(w, step)).toBeNull()
+      expect(w.state()).toEqual(after)
+    })
+    test('a late transcript of a closed question answers nothing', async () => {
+      const w = await at(data, 'work')
+      await w.say('(voice message)', { kind: 'voice' })
+      await w.press('skip')
+      const before = w.state()
+      expect(await late(w, 'work')).toBeNull()
+      expect(w.state()).toEqual(before)
+    })
+    test('a late transcript of a story still waited for is part of it', async () => {
+      const w = await at(data, 'listen')
+      await w.say('(voice message)', { kind: 'voice' })
+      const n = shown(w).length
+      w.talk.onAgentReply(OWNER) // «got it, I will write it down»
+      expect(await late(w, 'listen', 'reports every Monday')).toEqual({ meta: { first_talk_step: 'listen', first_talk: 'story' } })
+      await wait(80)
+      expect(shown(w)).toHaveLength(n)
+      w.talk.onAgentReply(OWNER)
+      await until(() => w.state().open)
+      expect(shown(w)).toHaveLength(n + 1)
+    })
+  })
+
+  describe('a question that reads like a button (free-text-button-collision)', () => {
+    const label = (step: string, key: string) => (data.screens[step].buttons![key].label as { en: string }).en
+    test.each(['home', 'surf', 'sport', 'travel', 'cook'])('%s: a question before «another, I will tell», the answer after it; a press keeps its key', async step => {
+      for (const text of [`${label(step, 'sometimes')}?`, `${label(step, 'yes')}?`]) {
+        const w = await at(data, step)
+        expect(await w.say(text, { msgId: 80 })).toEqual({ meta: { first_talk_step: step } })
+        expect(w.state().answers[step]).toBeUndefined()
+        await w.press('other')
+        expect(await w.say(text, { msgId: 81 })).toEqual({ consumed: true })
+        expect(w.state().answers[step]).toEqual({ msg: 81 })
+      }
+      const w = await at(data, step)
+      await w.press('other')
+      await w.press('sometimes')
+      expect(w.state().answers[step]).toEqual({ key: 'sometimes' })
+    })
+    test('on «fun» a question is his answer at once; the label alone is the button', async () => {
+      const w = await at(data, 'fun')
+      expect(await w.say(`${label('fun', 'surf')}?`, { msgId: 82 })).toEqual({ consumed: true })
+      expect(w.state().answers.fun).toEqual({ msg: 82 })
+      const b = await at(data, 'fun')
+      await b.say(label('fun', 'surf'))
+      expect(b.state().answers.fun).toEqual({ key: 'surf' })
+    })
+  })
+
+  describe('the closing words Telegram did not take (closing-send-discarded)', () => {
+    test.each([['taken', false], ['refused', true]])('S6t, %s', async (_n, refused) => {
+      const w = await at(data, 'S6t', {}, { S4b: ['week'] })
+      if (refused) w.tg.failSends = [refusal(403, 'Forbidden: bot was blocked by the user')]
+      const n = shown(w).length
+      await w.press('ticket')
+      const closing = plain((data.screens.S6t.buttons!.ticket.closing as { en: string }).en)
+      expect(shown(w).slice(n).map(m => m.text)).toEqual(refused ? [] : [closing])
+      expect(w.events).toHaveLength(1)
+      expect(w.events[0].content).toContain('S6t: ticket')
+      expect(w.events[0].content.includes('its closing did NOT reach him')).toBe(refused)
+      expect(w.state().answers.S6t).toEqual({ key: 'ticket' })
+    })
+  })
+
   test('«ok» on a screen with one button is that button; a question there goes to the session', async () => {
     const w = await at(data, 'S1b')
     expect(await w.say('ok')).toEqual({ consumed: true })
@@ -408,13 +660,58 @@ describe.each(FILES)('%s', (_file, data) => {
       expect(await again.say('продолжим')).toEqual({ consumed: true })
       expect(tg.seen.map(m => m.text)).toEqual([want(data, 'home', 'ru')])
     })
-    test('a restart while the session answers → the talk goes on by itself', async () => {
+    /** A second process on the same install, as after a restart. The first one's timers are set long enough to stay quiet. */
+    const restart = (w: W, over: Record<string, unknown> = {}) => {
+      const tg = fakeTelegram('Maya')
+      const again = runTalk(w.at, tg, { storyWaitMs: 60_000, ...over })
+      again.talk.begin()
+      return { tg, again }
+    }
+    const asked = (tg: W['tg']) => tg.seen.map(m => m.text)
+
+    test('a restart before the answer: the talk still waits; the answer then opens the question, once', async () => {
+      const w = await at(data, 'listen')
+      await w.say('Every Monday the zebra report')
+      const { tg, again } = restart(w)
+      await wait(80)
+      expect(asked(tg)).toEqual([])
+      again.talk.onAgentReply(OWNER)
+      await until(() => tg.seen.length > 0)
+      await wait(60)
+      expect(asked(tg)).toEqual([want(data, 'home', 'en')])
+      expect(readFileSync(statePathOf(w.at.home), 'utf8')).not.toContain('zebra')
+      expect(again.state().story).toBeUndefined()
+    })
+    test('a restart between the answer and the question: it comes after the delay, once, with no ready line', async () => {
+      const w = await at(data, 'listen', { over: { repeatAfterMs: 60_000 } })
+      await w.say('reports')
+      w.talk.onAgentReply(OWNER)
+      const { tg } = restart(w, { repeatAfterMs: 120 })
+      await wait(40)
+      expect(asked(tg)).toEqual([])
+      await until(() => tg.seen.length > 0)
+      await wait(150)
+      expect(asked(tg)).toEqual([want(data, 'home', 'en')])
+    })
+    test('a restart after the time ran out, the question not yet out: it comes once, with the ready line', async () => {
       const w = await at(data, 'listen')
       await w.say('reports')
-      const tg = fakeTelegram('Maya')
-      runTalk(w.at, tg).talk.begin()
+      writeState(w.at.home, { ...w.state(), story: { ...w.state().story!, last: Date.now() - 120_000 } })
+      const { tg } = restart(w)
       await until(() => tg.seen.length > 0)
-      expect(tg.seen[0].text).toBe(want(data, 'home', 'en'))
+      await wait(60)
+      expect(asked(tg)).toEqual([want(data, 'home', 'en', data.screens.listen.late!.en)])
+    })
+    test('the time ran out, Telegram took nothing, then a restart: still the ready line, once', async () => {
+      const w = await at(data, 'listen', { over: { storyWaitMs: 40 } })
+      w.tg.allowed = false
+      await w.say('reports')
+      await until(() => events(w).some(e => e === 'home send-failed'))
+      expect(w.state().story).toMatchObject({ over: true })
+      const { tg } = restart(w)
+      await until(() => tg.seen.length > 0)
+      await wait(60)
+      expect(asked(tg)).toEqual([want(data, 'home', 'en', data.screens.listen.late!.en)])
     })
     test('«привет» is no story: the question once more', async () => {
       const w = await at(data, 'eat', { lang: 'ru' })

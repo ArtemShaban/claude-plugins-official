@@ -289,6 +289,8 @@ const firstTalk = createFirstTalk({
   // Like the secretary's wake: no chat_id / message_id / user_id — it is the plugin's event, not his message.
   notify: (content, meta) => mcp.notification({ method: 'notifications/claude/channel', params: { content, meta } }),
   log: safeStderr,
+  // Its own wait never overtakes a message of his that is still being fetched or transcribed.
+  behindHisMessages: job => serialize(`chat:${lockOwnerId(ACCESS_LOCK, readLockedAccess, OWNER_TG_ID)}`, job),
 })
 
 // No token: a new install waits for it with the MCP side already up (the bot is made after the Claude login, its token
@@ -2810,6 +2812,25 @@ async function handleInbound(
     const emitDirect = (content: string, meta: Record<string, string>) =>
       mcp.notification({ method: 'notifications/claude/channel', params: { content, meta } })
     let lateCandidate: Omit<LateVoice, 'placeholderMs'> | undefined
+    // This message as the first talk reads it.
+    const talkMessage = (words: string, transcribed: boolean) => ({
+      chatId: chat_id,
+      fromId: String(from.id),
+      private: ctx.chat!.type === 'private',
+      msgId,
+      kind: attachment?.kind ?? (downloadImage ? 'photo' : unsupportedKind ? 'unreadable' : archiveKind ?? 'text'),
+      text: words,
+      transcribed,
+      forwarded: ctx.message?.forward_origin != null,
+      firstName: from.first_name,
+    })
+    // The first talk takes the late words for the question they were said to, while it still waits for them, and marks
+    // the late notification. The session gets them anyway: it waits for this voice.
+    const tellTalk = async (words: string): Promise<void> => {
+      if (!baseMeta.first_talk_step) return
+      const talk = await firstTalk.onLateVoice(talkMessage(words, true), baseMeta.first_talk_step)
+      if (talk && 'meta' in talk) Object.assign(baseMeta, talk.meta)
+    }
 
     // F4 fix (analysis/2026-09-17-voice-bridge-u3-verdict.md): every leg that
     // can hang (the voice envelope's own download, which has NO bound of its
@@ -2918,8 +2939,8 @@ async function handleInbound(
           author,
           download: voiceDownload.late,
           transcribe: voiceTranscribe,
-          onLate: (late, lateS) =>
-            emitDirect(withButtons(ctx.message, late.text), { ...baseMeta, ...late.meta, voice_late_s: String(lateS) }),
+          onLate: (late, lateS) => tellTalk(late.text).then(() =>
+            emitDirect(withButtons(ctx.message, late.text), { ...baseMeta, ...late.meta, voice_late_s: String(lateS) })),
           onLost: () =>
             emitDirect(withButtons(ctx.message, caption ?? '(voice message)'), { ...baseMeta, ...voiceAuthorMeta(author), voice_lost: '1' }),
         }
@@ -2939,17 +2960,7 @@ async function handleInbound(
     // The first talk (first-talk.ts): an answer to its open question moves the script and does not wake the session;
     // anything else wakes it as always, with the open screen named. null for everybody who already talks to the bot.
     if (firstTalk.active()) {
-      const talk = await firstTalk.onMessage({
-        chatId: chat_id,
-        fromId: String(from.id),
-        private: ctx.chat!.type === 'private',
-        msgId,
-        kind: attachment?.kind ?? (downloadImage ? 'photo' : unsupportedKind ?? archiveKind ?? 'text'),
-        text: bodyText,
-        transcribed: voiceMeta.transcript_source === 'bridge',
-        forwarded: ctx.message?.forward_origin != null,
-        firstName: from.first_name,
-      })
+      const talk = await firstTalk.onMessage(talkMessage(bodyText, voiceMeta.transcript_source === 'bridge'))
       if (talk && 'consumed' in talk) return
       if (talk) Object.assign(baseMeta, talk.meta)
     }
