@@ -69,6 +69,7 @@ import { createSecretary, directResultText, loadSecretaryState, previewResultTex
 import { packetWakeLine as topicPacketLine, topicWatch, wakeLine as topicWakeLine, watchMode as topicWatchMode } from './topic-watch'
 import { createTopicPackets } from './topic-packets'
 import { createGroupsSeen } from './groups-seen'
+import { CHECK_MS as PEOPLE_CHECK_MS, createPeopleNotice } from './people-notice'
 import { catchUp, createKeeper, createOutStore, isOwnDeliveredMedia, isUnknownOutcome, rememberPhotoSource, rememberRichOriginal, type Download } from './chat-store'
 import { clipUtf16, safeName } from './text-clip'
 import { CO_OWNERS_FILE, SUFFIX_BUTTONS_NOT_HERE, SUFFIX_BUTTONS_OFF, SUFFIX_BUTTONS_ON, SUFFIX_DONE_NOT_HERE, SUFFIX_DONE_OFF, SUFFIX_DONE_ON, SUFFIX_NOT_HERE, SUFFIX_OFF, SUFFIX_ON, buttonsCanCount, choicesKeyboard, createButtonsLog, doneKeyboard, handleYesNoPress, readCoOwners, settingOn, suffixDoneAuto, wantsButtons, wantsDoneButton, wantsYesNo, yesNoButtonsOn, yesNoKeyboard } from './yes-no'
@@ -1026,6 +1027,30 @@ bot.use(async (ctx, next) => {
   noteGroupSeen(ctx.update)
   await next()
 })
+
+// Somebody new may give tasks in a team group → one line into the owner's DM (people-notice.ts).
+const peopleNotice = createPeopleNotice({
+  file: join(STATE_DIR, 'people-told.json'),
+  // loadAccess() gives «no groups» for a broken lock; here nothing may be concluded from it.
+  groups: () => {
+    if (!readLockedAccess) return loadAccess().groups
+    const lock = readLockedAccess()
+    return lock.ok ? lock.access.groups : undefined
+  },
+  ownerId: voiceOwnerId,
+  coOwners: () => readCoOwners(CO_OWNERS_FILE, line => safeStderr(line + '\n')),
+  lang: () => uiLangOf(homedir()),
+  title: async chat => (await bot.api.getChat(chat)).title,
+  name: async (chat, user) => {
+    const { first_name, last_name } = (await bot.api.getChatMember(chat, Number(user))).user
+    return [first_name, last_name].filter(Boolean).join(' ')
+  },
+  send: (owner, text) => bot.api.sendMessage(owner, text),
+  log: line => safeStderr(line + '\n'),
+})
+setInterval(() => {
+  if (botToken) void peopleNotice.tick()
+}, PEOPLE_CHECK_MS).unref()
 
 // Telegram caps messages at 4096 chars. Split long replies, preferring
 // paragraph boundaries when chunkMode is 'newline'.

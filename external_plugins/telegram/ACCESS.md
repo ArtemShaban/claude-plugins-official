@@ -147,6 +147,9 @@ everyone-may-wake.
   ids as strings. Absent or malformed = nobody extra. Their wake carries
   `group_mode="member"` and `member_bound`, one fixed sentence that limits the
   task to this group's own matters.
+  When somebody new gets this right, the plugin itself writes one line into the
+  owner's DM within seconds, whoever changed the list and however. The rights it
+  has already told about are in `people-told.json` in the state folder.
 - **`requireMention: false`** in a team group: the owner, co-owners and `people`
   wake the assistant with every message of their own, no `@` needed (still not
   forwarded, not via an inline bot). A typed `yes xxxxx` never answers a

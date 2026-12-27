@@ -158,6 +158,8 @@ function install(locked: boolean, groups: Record<string, unknown>) {
   // Locked: the home copy lists no group — what wakes there comes from the host's list alone.
   writeFileSync(join(stateDir, 'access.json'), JSON.stringify({ ...access, ...(locked ? { groups: {} } : {}), pending: {} }))
   writeFileSync(join(data, 'config.json'), JSON.stringify({ user: { telegram_chat_id: ids.owner } }))
+  // These rights are already told (people-notice.ts has its own tests): no line into his DM here.
+  writeFileSync(join(stateDir, 'people-told.json'), JSON.stringify({ groups: Object.fromEntries(Object.entries(groups).map(([g, e]) => [g, (e as { people?: unknown }).people])) }))
   const updatesFile = join(dir, 'updates.json')
   const preload = join(dir, 'preload.ts')
   const callsLog = join(dir, 'calls.log')
