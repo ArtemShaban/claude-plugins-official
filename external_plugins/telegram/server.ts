@@ -1037,7 +1037,7 @@ const peopleNotice = createPeopleNotice({
       const lock = readLockedAccess()
       return lock.ok ? { groups: lock.access.groups, owner: lock.ownerChatId, coOwners } : undefined
     }
-    return { groups: loadAccess().groups, owner: OWNER_TG_ID, coOwners }
+    return { groups: loadAccess().groups, owner: voiceOwnerId(), coOwners }
   },
   // The owner the whole plugin obeys. Normal list: only while config.json still names them and this bot talks to them.
   owner: () => {
