@@ -69,6 +69,7 @@ import { createSecretary, directResultText, loadSecretaryState, previewResultTex
 import { packetWakeLine as topicPacketLine, topicWatch, wakeLine as topicWakeLine, watchMode as topicWatchMode } from './topic-watch'
 import { createTopicPackets } from './topic-packets'
 import { createGroupsSeen } from './groups-seen'
+import { CHECK_MS as PEOPLE_CHECK_MS, createPeopleNotice } from './people-notice'
 import { catchUp, createKeeper, createOutStore, isOwnDeliveredMedia, isUnknownOutcome, rememberPhotoSource, rememberRichOriginal, type Download } from './chat-store'
 import { clipUtf16, safeName } from './text-clip'
 import { CO_OWNERS_FILE, SUFFIX_BUTTONS_NOT_HERE, SUFFIX_BUTTONS_OFF, SUFFIX_BUTTONS_ON, SUFFIX_DONE_NOT_HERE, SUFFIX_DONE_OFF, SUFFIX_DONE_ON, SUFFIX_NOT_HERE, SUFFIX_OFF, SUFFIX_ON, buttonsCanCount, choicesKeyboard, createButtonsLog, doneKeyboard, handleYesNoPress, readCoOwners, settingOn, suffixDoneAuto, wantsButtons, wantsColumns, wantsDoneButton, wantsYesNo, yesNoButtonsOn, yesNoKeyboard } from './yes-no'
@@ -1027,6 +1028,36 @@ bot.use(async (ctx, next) => {
   await next()
 })
 
+// Somebody new may give tasks in a group → one line into the owner's DM (people-notice.ts).
+const peopleNotice = createPeopleNotice({
+  file: join(STATE_DIR, 'people-told.json'),
+  snapshot: () => {
+    const coOwners = readCoOwners(CO_OWNERS_FILE, line => safeStderr(line + '\n'))
+    if (readLockedAccess) {
+      const lock = readLockedAccess()
+      return lock.ok ? { groups: lock.access.groups, owner: lock.ownerChatId, coOwners } : undefined
+    }
+    return { groups: loadAccess().groups, owner: voiceOwnerId(), coOwners }
+  },
+  // The owner the whole plugin obeys. Normal list: only while config.json still names them and this bot talks to them.
+  owner: () => {
+    const id = voiceOwnerId()
+    if (readLockedAccess || id == null) return id
+    return userVoiceConfig(homedir()).chatId === id && loadAccess().allowFrom.includes(id) ? id : undefined
+  },
+  lang: () => uiLangOf(homedir()),
+  title: async chat => (await bot.api.getChat(chat)).title,
+  name: async (chat, user) => {
+    const { first_name, last_name } = (await bot.api.getChatMember(chat, Number(user))).user
+    return [first_name, last_name].filter(Boolean).join(' ')
+  },
+  send: (owner, text) => bot.api.sendMessage(owner, text),
+  log: line => safeStderr(line + '\n'),
+})
+setInterval(() => {
+  if (botToken) void peopleNotice.tick()
+}, PEOPLE_CHECK_MS).unref()
+
 // Telegram caps messages at 4096 chars. Split long replies, preferring
 // paragraph boundaries when chunkMode is 'newline'.
 
@@ -1237,6 +1268,18 @@ mcp.setRequestHandler(ListToolsRequestSchema, async () => ({
           emoji: { type: 'string' },
         },
         required: ['chat_id', 'message_id', 'emoji'],
+      },
+    },
+    {
+      name: 'create_topic',
+      description: "Create a forum topic in a configured group (skill telegram-bot, «create_topic»). The whole group sees it: only on the owner's or a co-owner's own order, or inside a grant. The bot must be a group admin with the right «Manage topics»; without it Telegram refuses. Returns the topic number (message_thread_id for reply) and its name. After a timeout, a network error or a 5xx the topic may already exist: do not call again, ask the person whether it appeared.",
+      inputSchema: {
+        type: 'object',
+        properties: {
+          chat_id: { type: 'string', description: 'The group chat id' },
+          name: { type: 'string', description: 'The topic name, 1-128 characters' },
+        },
+        required: ['chat_id', 'name'],
       },
     },
     {
@@ -1662,6 +1705,22 @@ mcp.setRequestHandler(CallToolRequestSchema, async req => {
           { type: 'emoji', emoji: args.emoji as ReactionTypeEmoji['emoji'] },
         ])
         return { content: [{ type: 'text', text: 'reacted' }] }
+      }
+      case 'create_topic': {
+        const chat_id = args.chat_id as string
+        assertAllowedChat(chat_id)
+        // assertAllowedChat also passes the DMs of allowFrom; the name store below is for access.groups only.
+        if (loadAccess().groups[chat_id] == null) throw new Error(`chat ${chat_id} is not a configured group`)
+        const topic = await bot.api.createForumTopic(chat_id, args.name as string)
+        // Stored from the answer: Telegram may send the bot no update about its own action. The answer has
+        // no date, so date 0: any event with a Telegram date (a rename seen before this answer) outranks this name.
+        learnTopicName(
+          ARCHIVE_ROOT,
+          chat_id,
+          { message_thread_id: topic.message_thread_id, date: 0, forum_topic_created: { name: topic.name } },
+          line => safeStderr(line + '\n'),
+        )
+        return { content: [{ type: 'text', text: `create_topic: ${chat_id} topic ${topic.message_thread_id} «${topic.name}» created` }] }
       }
       case 'download_attachment': {
         const file_id = args.file_id as string
