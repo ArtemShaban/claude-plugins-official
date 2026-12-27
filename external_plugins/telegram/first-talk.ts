@@ -42,7 +42,7 @@ export type TalkButton = {
   label: Texts | 'telegram-name'
   /** An emoji before the label; a tick or the mark of a press takes its place. */
   icon?: string
-  /** The answer comes as his next message; this text is the toast of the press. */
+  /** The answer comes as his next message; this text answers the press, as a message without buttons. */
   type?: Texts
   location?: true
   /** What the example task needs before it can start. */
@@ -159,6 +159,7 @@ export type TalkState = {
   asked_again: boolean // the one repeat after «привет» / «ok» is used up on this screen
   paused?: boolean // his last words were «пауза»: «продолжим» now asks the question again, it is no answer to it
   telling?: boolean // he pressed «another, I'll tell you»: his next words are the answer, whatever they are
+  naming?: boolean // he pressed «another name»: his next words are the name, «Test» and «Go» too (nameAfterPress)
   answers: Record<string, TalkAnswer>
   messages: Record<string, number[]>
   /** He is telling his story, the next question waits for the session's answer. Kept for a restart; never his words. */
@@ -298,6 +299,15 @@ export function nameFrom(text: string, words: TalkData['words']): string | null 
   if (!rest || /[?@/\\<>{}\[\]:;\d\n]/.test(rest) || rest.split(' ').length > 3 || rest.length > 40) return undefined
   if (startsWithOneOf(rest, words.task_starts)) return undefined
   return rest[0].toUpperCase() + rest.slice(1)
+}
+
+/** His name after «another name»: when nameFrom finds nothing, a name that is itself on the list of non-answers («Test»,
+ * «Go») counts too. «Hi find a taxi» is still none. */
+export function nameAfterPress(text: string, words: TalkData['words']): string | null | undefined {
+  const n = nameFrom(text, words)
+  if (n !== undefined) return n
+  const listed = nameFrom(text, { ...words, not_an_answer: [] })
+  return listed && isNotAnAnswer(listed, words) ? listed : undefined
 }
 
 const PLACE_MAX = 200
@@ -643,6 +653,7 @@ export function createFirstTalk(d: FirstTalkDeps) {
     state.asked_again = false
     delete state.paused
     delete state.telling
+    delete state.naming
     repeatWanted = false
     clearTimeout(repeatTimer)
   }
@@ -871,9 +882,15 @@ export function createFirstTalk(d: FirstTalkDeps) {
     }
     if (!s.keyboard) void mark(messageId, step, key)
     if (b.type) {
-      if (s.typed === 'words') { // his next message is the answer; on such a screen, whatever it looks like
-        state.telling = true
-        save()
+      // His next message is the answer: on a screen for his words whatever it looks like, at the name «Test» too.
+      if (s.typed === 'words') state.telling = true
+      if (s.typed === 'name') state.naming = true
+      save()
+      // No copy of the question: not among its messages, where a button said in words puts its mark.
+      try {
+        await sendOne(d.ownerId()!, s, boldOf(b.type[lang()], 0), false)
+      } catch (err) {
+        line(step, 'send-failed', undefined, err)
       }
       return
     }
@@ -1028,7 +1045,9 @@ export function createFirstTalk(d: FirstTalkDeps) {
     if (state.telling ? !noAnswer || said1 : s.typed === 'any' && !noAnswer) return own(m.msgId, body)
     if (isStory && !noAnswer) return toldStory(m.msgId)
     if (s.typed === 'words' && answer && !(paused && noAnswer)) return own(m.msgId, body)
-    if (noAnswer) {
+    // After a pause «go on» is no name.
+    const named = s.typed !== 'name' ? undefined : (state.naming && !paused ? nameAfterPress : nameFrom)(body, data.words)
+    if (noAnswer && !named) {
       if (!state.asked_again) {
         state.asked_again = true
         await askAgain()
@@ -1039,15 +1058,14 @@ export function createFirstTalk(d: FirstTalkDeps) {
       return { consumed: true as const }
     }
     if (s.typed === 'name') {
-      const n = nameFrom(body, data.words)
-      if (n === null) {
+      if (named === null) {
         line(state.step, 'answer')
         await answered({ key: 'none' })
         return { consumed: true as const }
       }
-      if (!n) return toAgent()
-      name = n
-      return own(m.msgId, n)
+      if (!named) return toAgent()
+      name = named
+      return own(m.msgId, named)
     }
     if (s.typed === 'place' && answer) return own(m.msgId, body)
     if (s.typed === 'task') {
@@ -1088,7 +1106,7 @@ export function createFirstTalk(d: FirstTalkDeps) {
         if (state.answers[data.order[0]]?.key === 'tg' || state.step === data.order[0]) await learnName(d.ownerId()!)
         await inOrder(async () => {
           const a = state.answers[data.order[0]]
-          name = a?.key === 'tg' ? telegramName : a?.msg != null ? nameFrom(wordsOf(a.msg) ?? '', data.words) ?? undefined : undefined
+          name = a?.key === 'tg' ? telegramName : a?.msg != null ? nameAfterPress(wordsOf(a.msg) ?? '', data.words) ?? undefined : undefined
           await run()
         })
       })().catch(err => line(state.step, 'begin-failed', undefined, err))
@@ -1098,8 +1116,7 @@ export function createFirstTalk(d: FirstTalkDeps) {
       if (!p.data.startsWith(PRESS)) return false
       const [step, key] = p.data.slice(PRESS.length).split(':')
       const mine = on && p.fromId === d.ownerId() && p.chatId === p.fromId && p.chatType === 'private'
-      const t = mine && step === state.step ? data.screens[step].buttons?.[key]?.type?.[lang()] : undefined
-      void toast(t).catch(() => {})
+      void toast().catch(() => {})
       if (!mine) return true
       await inOrder(async () => {
         // A press of an answered question changes nothing.

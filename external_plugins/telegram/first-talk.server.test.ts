@@ -328,8 +328,8 @@ describe('a new install without a token', () => {
       expect(s.state().step).toBe(after)
       messageId += 1
     }
-    await until(() => s.sent().length === 6)
-    expect(s.sent().map(c => c.text).slice(1)).toEqual(['Yours?', 'Yours?', 'Sometimes?', 'Sometimes?', 'Pick.'])
+    await until(() => s.sent().length === 8)
+    expect(s.sent().map(c => c.text).slice(1)).toEqual(['Yours?', 'Yours?', 'Sometimes?', 'Say', 'Sometimes?', 'Say', 'Pick.'])
   }, 60000)
 
   test('v6, rich messages and a slow photo: a story on S5, answers on work and fun; the next question waits for the photo', async () => {

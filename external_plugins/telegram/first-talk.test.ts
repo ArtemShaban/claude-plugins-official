@@ -289,7 +289,7 @@ describe('a fast greeting with his face', () => {
     w.talk.begin()
     await until(() => w.tg.calls.includes('editMessageMedia'))
     await act(w)
-    expect(texts(w.tg)[1]).toBe(hello)
+    expect(texts(w.tg).filter(x => x !== 'Write it')[1]).toBe(hello)
     expect(w.last().text).toContain('Where?')
     expect(w.tg.seen[0].picture).toBeUndefined() // the answer did not wait
     await until(() => w.tg.seen[0].picture != null)
@@ -366,13 +366,13 @@ describe('buttons (AC4)', () => {
     expect(w.last().text).toBe('Any time')
     expect(w.events.length).toBe(1)
   })
-  test('«another name» / «own task»: a toast, the question stays open for his next message', async () => {
+  test('«another name»: its words as a message, the question stays open for his next message', async () => {
     const w = await greeted()
     await w.press('other')
-    expect(w.toasts).toEqual(['Write it'])
+    expect([w.toasts, w.last().text, w.last().rows]).toEqual([[undefined], 'Write it', undefined])
     expect(w.state().step).toBe('S1')
     await w.say('Bob')
-    expect(texts(w.tg)[1]).toBe('Nice, Bob!')
+    expect(texts(w.tg)[2]).toBe('Nice, Bob!')
   })
   test('a press of an answered question, a double press, a foreign key change nothing', async () => {
     const w = await greeted()
