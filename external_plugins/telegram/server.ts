@@ -2622,8 +2622,9 @@ async function handleInbound(
   // pending permission request, emit the structured event instead of
   // relaying as chat. The sender is already gate()-approved at this point
   // (non-allowlisted senders were dropped above), so we trust the reply.
-  // Never in a team group: with requireMention:false a member's plain «yes xxxxx» would approve a tool call.
-  const permMatch = isTeamGroup(access.groups[chat_id]) ? null : PERMISSION_REPLY_RE.exec(rawText)
+  // Only in a DM (gate() let it through by allowFrom, and only those DMs get the request): in a group a member's plain
+  // «yes xxxxx» would approve a tool call.
+  const permMatch = ctx.chat!.type === 'private' ? PERMISSION_REPLY_RE.exec(rawText) : null
   if (permMatch) {
     void mcp.notification({
       method: 'notifications/claude/channel/permission',

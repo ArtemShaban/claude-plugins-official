@@ -18,7 +18,7 @@ const BOT = 'test_bot'
 const NOW_S = Math.floor(Date.now() / 1000)
 const ids = CASES.ids as Record<string, string>
 const entries = CASES.entries as Record<string, Record<string, unknown>>
-type Wake = 'team' | 'member' | null
+type Wake = 'team' | 'member' | 'woken without a mode' | null
 type Note = { content: string; meta: Record<string, string> }
 
 // One letter per message kind, in this order: t = team, m = member, . = archived only.
@@ -93,8 +93,15 @@ for (const c of CASES.wakes) {
 MALFORMED.forEach((v, i) => add(`people = ${JSON.stringify(v).slice(0, 60)}`, malformedChat(i), 'person', body('at'), null))
 for (const s of ['777000', '1087968824', '136817688']) add(`service id ${s} in people`, SERVICE_CHAT, s, body('at'), null)
 add('a linked channel under «all»', chatOf.all_every, '777000', { ...body('plain'), sender_chat: { id: -1009, type: 'channel', title: 'c' } }, null)
+// A typed permission answer in a group: old_list wants a mention, and a reply to the bot is one there.
 const PERM = nextId
-add('a member types a permission answer', chatOf.all_every, 'other', { text: 'yes abcde' }, 'member')
+const YES = { text: 'yes abcde' }
+add('a permission answer, all', chatOf.all_every, 'other', YES, 'member')
+add('a permission answer, people', chatOf.people_every, 'person', YES, 'member')
+add('a permission answer, old_everyone', chatOf.old_everyone, 'other', YES, 'woken without a mode')
+add('a permission answer, old_everyone, the owner', chatOf.old_everyone, 'owner', YES, 'woken without a mode')
+add('a permission answer, old_list', chatOf.old_list, 'person', { ...body('reply'), ...YES }, 'woken without a mode')
+const PERM_END = nextId
 add('a kind without a handler under «all» × every', chatOf.all_every, 'other', { dice: { emoji: '🎲', value: 3 } }, null)
 
 const ADDED = -1004000000001
@@ -102,6 +109,8 @@ updates.push({ update_id: 5001, my_chat_member: {
   chat: { id: ADDED, type: 'supergroup', title: 'Новая', is_forum: true }, from: { id: Number(ids.owner), is_bot: false, first_name: 'o' }, date: NOW_S,
   old_chat_member: { status: 'left', user: botUser }, new_chat_member: { status: 'administrator', user: botUser },
 } })
+// The one that counts: from his DM. The link behind a word is not a part of the answer.
+updates.push({ update_id: 8999, message: { message_id: 8999, date: NOW_S, chat: { id: Number(ids.owner), type: 'private' }, from: { id: Number(ids.owner), is_bot: false, first_name: 'o', username: 'o' }, text: 'yes fghij', entities: [{ type: 'text_link', offset: 4, length: 5, url: 'https://example.com/' }] } })
 // Last: his DM. When it is archived, everything above went through (updates are handled in order).
 updates.push({ update_id: 9000, message: { message_id: 9000, date: NOW_S, chat: { id: Number(ids.owner), type: 'private' }, from: { id: Number(ids.owner), is_bot: false, first_name: 'o', username: 'o' }, text: 'конец' } })
 
@@ -245,7 +254,7 @@ for (const locked of [false, true]) {
     beforeAll(async () => {
       await it.start()
       it.feed(updates)
-      await it.until('the last update', () => it.archived(ids.owner).length > 0)
+      await it.until('the last update', () => it.archived(ids.owner).some(l => l.msg_id === 9000))
       await new Promise(r => setTimeout(r, 1000))
     }, 60000)
     afterAll(async () => { await it.stop(); it.clean() })
@@ -267,9 +276,11 @@ for (const locked of [false, true]) {
       const lost = expected.filter(e => !it.archived(e.chat).some(l => l.msg_id === e.id))
       expect(lost.map(e => e.what)).toEqual([])
     })
-    test('a member\'s «yes xxxxx» answers no permission request, it is a plain wake', () => {
-      expect(it.permissions).toEqual([])
-      expect(it.notes.find(n => n.meta.message_id === String(PERM))?.content).toBe('yes abcde')
+    test('«yes xxxxx» answers a permission request only from the DM; in any group it is a plain wake', () => {
+      expect(it.permissions).toEqual([{ request_id: 'fghij', behavior: 'allow' }])
+      for (let id = PERM; id < PERM_END; id++) {
+        expect(it.notes.filter(n => n.meta.message_id === String(id)).map(n => n.content)).toEqual(['yes abcde'])
+      }
     })
     test('groups-seen.json: the group he added, with who and topics; a listed one by its message', () => {
       const g = JSON.parse(readFileSync(join(it.stateDir, 'groups-seen.json'), 'utf8')).groups
