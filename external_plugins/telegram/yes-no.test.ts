@@ -21,6 +21,7 @@ import {
   SUFFIX_DONE_ON,
   wantsDoneButton,
   wantsButtons,
+  wantsColumns,
   choicesKeyboard,
   SUFFIX_BUTTONS_NOT_HERE,
   SUFFIX_BUTTONS_OFF,
@@ -612,6 +613,29 @@ describe('buttons: args (К2)', () => {
       expect(() => wantsButtons({ buttons: three, ...extra })).toThrow(new RegExp(`${name}.*separate reply`))
     })
   }
+})
+
+describe('buttons: columns', () => {
+  const data = (n: number, columns?: unknown) =>
+    choicesKeyboard([...'12345678'].slice(0, n), wantsColumns({ buttons: ['x'], columns })).map(r => r.map(b => b.callback_data))
+  test('absent → one per row, as ever; 2 → pairs in order, an odd last one alone', () => {
+    expect(data(3)).toEqual([['yn:1'], ['yn:2'], ['yn:3']])
+    expect(data(3, null)).toEqual([['yn:1'], ['yn:2'], ['yn:3']])
+    expect(data(1, 2)).toEqual([['yn:1']])
+    expect(data(4, 2)).toEqual([['yn:1', 'yn:2'], ['yn:3', 'yn:4']])
+    expect(data(5, 2)).toEqual([['yn:1', 'yn:2'], ['yn:3', 'yn:4'], ['yn:5']])
+    expect(data(8, 2)).toHaveLength(4)
+  })
+  test('anything else, or without buttons → an error', () => {
+    for (const columns of [1, 3, '2', true]) expect(() => wantsColumns({ buttons: ['x'], columns })).toThrow(/columns must be 2/)
+    expect(() => wantsColumns({ columns: 2 })).toThrow(/only with buttons/)
+  })
+  test('the press of a button in the second column arrives as from a single one', async () => {
+    const { d, calls } = deps()
+    await handleYesNoPress(press('yn:2', OWNER, { id: OWNER, type: 'private' }, 502, choicesKeyboard(['A', 'Второй', 'C'], 2)), d)
+    expect(calls.notify).toHaveLength(1)
+    expect(calls.notify[0]).toMatchObject({ content: '(button on message 502: Второй)', meta: { reaction_added: '✅', via: 'button', reaction_label: 'Второй' } })
+  })
 })
 
 describe('buttons: press (К1, К3)', () => {

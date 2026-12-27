@@ -72,7 +72,7 @@ import { createGroupsSeen } from './groups-seen'
 import { CHECK_MS as PEOPLE_CHECK_MS, createPeopleNotice } from './people-notice'
 import { catchUp, createKeeper, createOutStore, isOwnDeliveredMedia, isUnknownOutcome, rememberPhotoSource, rememberRichOriginal, type Download } from './chat-store'
 import { clipUtf16, safeName } from './text-clip'
-import { CO_OWNERS_FILE, SUFFIX_BUTTONS_NOT_HERE, SUFFIX_BUTTONS_OFF, SUFFIX_BUTTONS_ON, SUFFIX_DONE_NOT_HERE, SUFFIX_DONE_OFF, SUFFIX_DONE_ON, SUFFIX_NOT_HERE, SUFFIX_OFF, SUFFIX_ON, buttonsCanCount, choicesKeyboard, createButtonsLog, doneKeyboard, handleYesNoPress, readCoOwners, settingOn, suffixDoneAuto, wantsButtons, wantsDoneButton, wantsYesNo, yesNoButtonsOn, yesNoKeyboard } from './yes-no'
+import { CO_OWNERS_FILE, SUFFIX_BUTTONS_NOT_HERE, SUFFIX_BUTTONS_OFF, SUFFIX_BUTTONS_ON, SUFFIX_DONE_NOT_HERE, SUFFIX_DONE_OFF, SUFFIX_DONE_ON, SUFFIX_NOT_HERE, SUFFIX_OFF, SUFFIX_ON, buttonsCanCount, choicesKeyboard, createButtonsLog, doneKeyboard, handleYesNoPress, readCoOwners, settingOn, suffixDoneAuto, wantsButtons, wantsColumns, wantsDoneButton, wantsYesNo, yesNoButtonsOn, yesNoKeyboard } from './yes-no'
 import { QUEUE_KEYBOARD_SWITCH, queueKeyboardFor } from './queue-keyboard'
 import { captions, uiLangOf } from './ui-lang'
 import { asksHandStep } from './hand-step'
@@ -1110,7 +1110,7 @@ const mcp = new Server(
       '',
       'A message whose tag has unsupported_kind="<kind>" (body "(<kind>)") is a Telegram message of that kind the plugin could not read; its content is not passed — tell the sender, in their language, that you could not read it and ask them to send it as text.',
       '',
-      'first_talk_step="<screen>" on a message: the plugin itself is leading the first conversation of a new person and its question <screen> is still open. Answer the message only; the plugin repeats its question after your reply. first_talk="done" (event="first_talk", or on the message with their own first task; first_talk_answers = the answers): the script is over, you go on. Both: skill user-onboarding.',
+      'first_talk_step="<screen>" on a message: the plugin itself is leading the first conversation of a new person and its question <screen> is still open. Answer the message only; the plugin repeats its question after your reply. With first_talk="story" the message is their story (more of it may follow): one reply with reply_to = their latest message of it, no question; the plugin asks its next question after that one is answered. first_talk="done" (event="first_talk", or on the message with their own first task; first_talk_answers = the answers): the script is over, you go on. The state file names the script played (first-talk.json or first-talk-v6.json). All of it: skill user-onboarding.',
       '',
       'A <channel> block with meta event="reaction" is not a chat message — it means the sender changed their emoji reaction on an earlier message (message_id identifies which one). reaction_added / reaction_removed list the emoji they added/removed (space-separated). Use this for lightweight signals, e.g. a 👍 reaction on a message you sent asking for approval. Do not reply to a reaction unless it warrants one — often the right response is to act on the signal silently.',
       '',
@@ -1235,6 +1235,11 @@ mcp.setRequestHandler(ListToolsRequestSchema, async () => ({
             type: 'array',
             items: { type: 'string' },
             description: "Optional. 1-8 button labels under the message, one line each, at most 32 characters, no two equal, in the person's language: the possible answers to a question or an offer in it («Вариант A» · «Вариант B» · «Ни один»; «Да на всё»). One press = that answer; it arrives as the presser's reaction event with reaction_added ✅, via=\"button\" and the pressed label (reaction_label and the text), and the message then shows «✅ <label>». It is their choice, never a «да» where a rule needs one (money, a message in their name, a laws slot line, access) — there yes_no, or no buttons where the yes_no description says so. Same switch and same chats as yes_no; off, or a press would not count there → the text goes plain and the result says so. Cannot be combined with yes_no, done_button, checklist, files, voice or as_owner_to.",
+          },
+          columns: {
+            type: 'integer',
+            enum: [2],
+            description: 'Optional, only with buttons. 2 → two buttons in a row, an odd last one alone: for short labels (a longer one is cut on a phone). Left out → one button per row.',
           },
           done_button: {
             type: 'string',
@@ -1389,6 +1394,7 @@ mcp.setRequestHandler(CallToolRequestSchema, async req => {
         const doneOn = doneHere && yesNoButtonsOn(homedir(), undefined, { warn: safeStderr })
         // `buttons` (yes-no.ts, spec 2026-12-22 §2.1): 1-8 options, same switch and chats; refused with either of the two above.
         const choices = wantsButtons({ buttons: args.buttons, yes_no: args.yes_no, done_button: args.done_button, checklist: args.checklist, files, voice: args.voice, as_owner_to: args.as_owner_to })
+        const columns = wantsColumns({ columns: args.columns, buttons: args.buttons })
         const choicesHere = choices != null && buttonsCountIn(chat_id)
         const choicesOn = choicesHere && yesNoButtonsOn(homedir(), undefined, { warn: safeStderr })
         // No button asked for, but the text hands the person a step for their own hands → the plugin puts «Готово» itself
@@ -1554,7 +1560,7 @@ mcp.setRequestHandler(CallToolRequestSchema, async req => {
             ...(yesNoOn ? { reply_markup: { inline_keyboard: yesNoKeyboard(uiLangOf(homedir())) } } : {}),
             ...(doneOn ? { reply_markup: { inline_keyboard: doneKeyboard(doneLabel as string) } } : {}),
             ...(autoDoneLabel != null ? { reply_markup: { inline_keyboard: doneKeyboard(autoDoneLabel) } } : {}),
-            ...(choicesOn ? { reply_markup: { inline_keyboard: choicesKeyboard(choices as string[]) } } : {}),
+            ...(choicesOn ? { reply_markup: { inline_keyboard: choicesKeyboard(choices as string[], columns) } } : {}),
             ...(queueKb ? { reply_markup: queueKb } : {}),
           }
 
@@ -1689,7 +1695,7 @@ mcp.setRequestHandler(CallToolRequestSchema, async req => {
         const yesNoNote = yesNo ? (yesNoOn ? SUFFIX_ON : !yesNoHere ? SUFFIX_NOT_HERE : SUFFIX_OFF) : ''
         const doneNote = doneLabel != null ? (doneOn ? SUFFIX_DONE_ON : !doneHere ? SUFFIX_DONE_NOT_HERE : SUFFIX_DONE_OFF) : ''
         const autoDoneNote = autoDoneLabel != null ? suffixDoneAuto(autoDoneLabel) : ''
-        firstTalk.onAgentReply(chat_id) // a question of the first talk is open → it is asked once more after this answer
+        firstTalk.onAgentReply(chat_id, reply_to) // a question of the first talk is open → it is asked once more after this answer; his story → the next one
         const choicesNote = choices != null ? (choicesOn ? SUFFIX_BUTTONS_ON : !choicesHere ? SUFFIX_BUTTONS_NOT_HERE : SUFFIX_BUTTONS_OFF) : ''
         return { content: [{ type: 'text', text: result + voiceNote + yesNoNote + doneNote + autoDoneNote + choicesNote }] }
       }
@@ -2860,6 +2866,7 @@ async function handleInbound(
   // one. Ordering across text/photo/voice within ONE chat is guaranteed by
   // enqueue order + the chain; different chats never wait on each other
   // (separate Map keys in voice-delivery.ts).
+  if (ctx.chat!.type === 'private') firstTalk.onArrival(chat_id, String(from.id), msgId)
   void serialize(`chat:${chat_id}`, async () => {
     let bodyText = text
     let imagePath: string | undefined
@@ -3042,7 +3049,7 @@ async function handleInbound(
         fromId: String(from.id),
         private: ctx.chat!.type === 'private',
         msgId,
-        kind: attachment?.kind ?? (downloadImage ? 'photo' : unsupportedKind ?? archiveKind ?? 'text'),
+        kind: attachment?.kind ?? (downloadImage ? 'photo' : unsupportedKind ? 'unreadable' : archiveKind ?? 'text'),
         text: bodyText,
         transcribed: voiceMeta.transcript_source === 'bridge',
         forwarded: ctx.message?.forward_origin != null,

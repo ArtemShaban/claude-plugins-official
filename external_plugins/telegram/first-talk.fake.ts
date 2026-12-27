@@ -11,7 +11,7 @@ import { createFirstTalk, statePathOf, type TalkData, type TalkMessage, type Tal
 
 export const OWNER = '111111111'
 
-export type Seen = { id: number; text: string; picture?: string; bold?: string; rows?: { text: string; data?: string; location?: boolean }[][]; field?: boolean; removesField?: boolean; at: number; deleted?: boolean }
+export type Seen = { id: number; text: string; picture?: string; bold?: string; bolds?: string[]; rows?: { text: string; data?: string; location?: boolean }[][]; field?: boolean; removesField?: boolean; at: number; deleted?: boolean }
 
 export function refusal(code: number, description: string, parameters: Record<string, unknown> = {}): GrammyError {
   return new GrammyError(`Call failed (${code})`, { ok: false, error_code: code, description, parameters } as never, 'sendMessage', {})
@@ -47,11 +47,12 @@ export function fakeTelegram(firstName: string | undefined = 'Maya') {
     const err = f.failSends.shift()
     if (err) throw err
     const m = o?.reply_markup ?? {}
-    const e = o?.entities?.[0]
+    const [e, ...more] = o?.entities ?? []
     const row: Seen = {
       id: f.nextId++, text, at: Date.now(),
       ...(picture ? { picture } : {}),
       ...(e ? { bold: text.slice(e.offset, e.offset + e.length) } : {}),
+      ...(more.length ? { bolds: [e, ...more].map(x => text.slice(x.offset, x.offset + x.length)) } : {}),
       ...(m.inline_keyboard ? { rows: m.inline_keyboard.map((r: any[]) => r.map(b => ({ text: b.text, data: b.callback_data }))) } : {}),
       ...(m.keyboard ? { field: true, rows: m.keyboard.map((r: any[]) => r.map(b => ({ text: b.text, ...(b.request_location ? { location: true } : {}) }))) } : {}),
       ...(m.remove_keyboard ? { removesField: true } : {}),
@@ -82,6 +83,8 @@ export function fakeTelegram(firstName: string | undefined = 'Maya') {
       const m = seen.find(x => x.id === id)!
       m.text = media.caption
       m.picture = String(media.media.filename ?? 'picture')
+      // The caption's own bold: lost there, lost on screen.
+      if (m.bolds) m.bolds = (media.caption_entities ?? []).map((x: any) => media.caption.slice(x.offset, x.offset + x.length))
       const rows = o?.reply_markup?.inline_keyboard
       if (rows) m.rows = rows.map((r: any[]) => r.map(b => ({ text: b.text, data: b.callback_data })))
       else delete m.rows
@@ -175,8 +178,12 @@ export function runTalk(at: { home: string }, tg: ReturnType<typeof fakeTelegram
     ...over,
   })
   let msgId = 1000
-  const say = (text: string, m: Partial<TalkMessage> = {}) =>
-    talk.onMessage({ chatId: OWNER, fromId: OWNER, private: true, msgId: msgId++, kind: 'text', text, forwarded: false, firstName: 'Maya', ...m })
+  // As the server does: a message is seen when it comes in, and handed over when its photo or voice is here.
+  const say = (text: string, m: Partial<TalkMessage> = {}) => {
+    const msg = { chatId: OWNER, fromId: OWNER, private: true, msgId: msgId++, kind: 'text', text, forwarded: false, firstName: 'Maya', ...m }
+    talk.onArrival(msg.chatId, msg.fromId, msg.msgId)
+    return talk.onMessage(msg)
+  }
   const last = () => tg.seen.filter(m => !m.deleted && !m.removesField).at(-1)!
   const press = (key: string, p: { messageId?: number; fromId?: string; chatId?: string; chatType?: string; step?: string } = {}) => {
     const on = [...tg.seen].reverse().find(m => m.rows?.flat().some(b => b.data?.endsWith(`:${key}`) && (!p.step || b.data.startsWith(`ft:${p.step}:`))))
@@ -207,16 +214,23 @@ export function nextQuestion(data: TalkData, step: string): string {
   }) ?? 'done'
 }
 
-/** Answers question after question, whatever the order in the file, until `stop` is open or the script is over. */
-export async function answerUntil(w: ReturnType<typeof runTalk>, answers: Record<string, string[]>, stop = 'done', before?: () => void): Promise<void> {
+/** Answers question after question, whatever the order in the file, until `stop` is open or the script is over. A story is
+ * answered by the session at once. */
+export async function answerUntil(w: ReturnType<typeof runTalk>, answers: Record<string, string[]>, stop = 'done', before?: () => void | Promise<void>): Promise<void> {
   while (w.state().step !== stop && w.state().step !== 'done') {
     const step = w.state().step
     if (!answers[step]) throw new Error(`no answer for ${step}`)
     for (const a of answers[step]) {
-      before?.()
-      if (a === 'location') await w.say('(location: -8.5, 115.2)', { kind: 'location' })
-      else if (a.startsWith('say:')) await w.say(a.slice(4))
+      await before?.()
+      let r: unknown
+      if (a === 'location') r = await w.say('(location: -8.5, 115.2)', { kind: 'location' })
+      else if (a.startsWith('say:')) r = await w.say(a.slice(4))
+      else if (a.startsWith('voice:')) r = await w.say(a.slice(6), { kind: 'voice', transcribed: true })
       else await w.press(a, { step })
+      if ((r as { meta?: Record<string, string> } | undefined)?.meta?.first_talk === 'story') {
+        w.talk.onAgentReply(OWNER)
+        await until(() => w.state().open || w.state().step === 'done')
+      }
     }
     if (w.state().step === step) throw new Error(`${step} did not move on`)
   }

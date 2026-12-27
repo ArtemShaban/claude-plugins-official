@@ -7,7 +7,7 @@
 import { afterAll, describe, expect, test } from 'bun:test'
 import { appendFileSync, existsSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'fs'
 import { join } from 'path'
-import { DATA_NAME, logPathOf } from './first-talk'
+import { DATA_NAME, DATA_NAME_V6, logPathOf } from './first-talk'
 import { OWNER, fakeInstall, until, type Made } from './first-talk.fake'
 import { coreDirOf } from './yes-no'
 
@@ -28,9 +28,11 @@ const FRIEND = 222222222
 const cleanup: (() => void)[] = []
 afterAll(() => { for (const c of cleanup.splice(0)) c() })
 
-function start(o: { token?: boolean; old?: boolean; data?: boolean; made?: Made; slowStartMs?: number; picture?: boolean } = {}) {
+/** `voice`: every transcription says these words; Telegram hands a `late…` file over on the second ask, the plugin's
+ * first re-fetch (2 min) comes after 2.5 s, and a `slow…` file takes 5 s. */
+function start(o: { token?: boolean; old?: boolean; data?: boolean; made?: Made; slowStartMs?: number; picture?: boolean; v6?: unknown; voice?: string } = {}) {
   const data = o.picture ? { ...DATA, screens: { ...DATA.screens, S1: { ...DATA.screens.S1, picture: t('assets/p.png') } } } : DATA
-  const at = fakeInstall(o.data === false ? {} : { [DATA_NAME]: JSON.stringify(data), 'assets/p.png': 'png' }, 'en', {}, o.made)
+  const at = fakeInstall(o.data === false ? {} : { [DATA_NAME]: JSON.stringify(data), ...(o.v6 ? { [DATA_NAME_V6]: JSON.stringify(o.v6) } : {}), 'assets/p.png': 'png' }, 'en', {}, o.made)
   const updates = join(at.home, 'updates.jsonl')
   const callsLog = join(at.home, 'calls.jsonl')
   const allowed = join(at.home, 'allowed')
@@ -45,12 +47,20 @@ function start(o: { token?: boolean; old?: boolean; data?: boolean; made?: Made;
   const envFile = join(at.stateDir, '.env')
   const giveToken = () => writeFileSync(envFile, 'TELEGRAM_BOT_TOKEN=1:test\n')
   if (o.token) giveToken()
+  const stub = join(at.home, 'transcribe.sh')
+  if (o.voice) writeFileSync(stub, `#!/bin/sh\necho '${o.voice}'\n`, { mode: 0o755 })
   const preload = join(at.home, 'fake-bot-api.ts')
   writeFileSync(preload, /* ts */ `
 import { appendFileSync, existsSync, readFileSync } from 'fs'
 let next = 900, served = 0
+const asked = new Set<string>()
+if (${!!o.voice}) {
+  const real = globalThis.setTimeout
+  globalThis.setTimeout = ((fn: any, ms?: number, ...a: any[]) => real(fn, ms != null && ms > 110_000 && ms <= 120_000 ? 2500 : ms, ...a)) as any
+}
 const fake = async (url: any, init?: any) => {
   const u = String(url), method = u.split('/').pop()!
+  if (u.includes('/file/bot')) return new Response('BYTES')
   let p: any = {}
   try { p = JSON.parse(init?.body ?? '{}') } catch {}
   if (method !== 'getUpdates') appendFileSync(${JSON.stringify(callsLog)}, JSON.stringify({ at: Date.now(), url: u, method, ...p }) + '\\n')
@@ -59,6 +69,11 @@ const fake = async (url: any, init?: any) => {
   if (method === 'getMe' || method === 'deleteWebhook') await new Promise(r => setTimeout(r, ${o.slowStartMs ?? 0}))
   let result: unknown = true
   if (method === 'getMe') result = { id: 1, is_bot: true, first_name: 'bot', username: 'test_bot' }
+  else if (method === 'getFile') {
+    if (p.file_id.startsWith('late') && !asked.has(p.file_id)) { asked.add(p.file_id); return no(504, 'Gateway Timeout') }
+    if (p.file_id.startsWith('slow')) await new Promise(r => setTimeout(r, 5000))
+    result = { file_id: p.file_id, file_unique_id: 'u' + p.file_id, file_size: 5, file_path: 'files/' + p.file_id }
+  }
   else if (method === 'getUpdates') {
     for (let i = 0; i < 20; i++) {
       const all = readFileSync(${JSON.stringify(updates)}, 'utf8').split('\\n').filter(Boolean)
@@ -78,7 +93,7 @@ require('node-fetch').default = fake
 `)
   const child = Bun.spawn(['bun', '--preload', preload, join(import.meta.dir, 'server.ts')], {
     cwd: import.meta.dir,
-    env: { PATH: process.env.PATH ?? '/usr/bin:/bin', HOME: at.home, TELEGRAM_STATE_DIR: at.stateDir },
+    env: { PATH: process.env.PATH ?? '/usr/bin:/bin', HOME: at.home, TELEGRAM_STATE_DIR: at.stateDir, ...(o.voice ? { SAM_TRANSCRIBE_CMD: stub } : {}) },
     stdin: 'pipe', stdout: 'pipe', stderr: 'pipe',
   })
   const out: any[] = []
@@ -106,7 +121,7 @@ require('node-fetch').default = fake
     ...at, child, giveToken, rpc,
     allow: () => writeFileSync(allowed, ''),
     say: (extra: Record<string, unknown>, from: number = Number(OWNER)) => {
-      const n = id++
+      const n = id++ + (o.v6 ? 5000 : 0) // Telegram's ids grow over both sides: his message under a question has a higher one
       appendFileSync(updates, JSON.stringify({ update_id: n, message: { message_id: n, date: Math.floor(Date.now() / 1000), chat: { id: from, type: 'private' }, from: { id: from, is_bot: false, first_name: 'Maya' }, ...extra } }) + '\n')
       return String(n)
     },
@@ -252,6 +267,102 @@ describe('a new install without a token', () => {
     await until(() => s.wakes().length === 3)
     expect(s.wakes()[2].meta).toMatchObject({ event: 'first_talk', first_talk: 'done' })
   }, 20000)
+
+  test('the second script: his story wakes the session with first_talk="story"; its reply, two buttons in a row, brings the next question', async () => {
+    const v6 = {
+      ...DATA, version: 2, only_for: [OWNER], order: ['S1', 'eat', 'S6'],
+      screens: { ...DATA.screens, eat: { messages: [t('What ate your time?')], typed: 'story', late: t('Noted.'), rows: [['skip']], buttons: { skip: { label: t('Skip') } } } },
+    }
+    const s = start({ token: true, v6 })
+    s.allow()
+    await until(() => s.sent().length === 1, 5000)
+    s.press('ft:S1:skip', 900)
+    await until(() => s.sent().length === 2)
+    const id = s.say({ photo: [{ file_id: 'f', file_unique_id: 'u', width: 1, height: 1 }], caption: 'reports' })
+    await until(() => s.wakes().length === 1, 8000)
+    expect(s.wakes()[0]).toMatchObject({ content: 'reports', meta: { message_id: id, first_talk_step: 'eat', first_talk: 'story' } })
+    mkdirSync(join(coreDirOf(s.home), 'tools'), { recursive: true })
+    writeFileSync(join(coreDirOf(s.home), 'tools', 'sam_data.py'), "print('true')\n")
+    const alone = await s.rpc('tools/call', { name: 'reply', arguments: { chat_id: OWNER, text: 'x', columns: 2 } })
+    expect([alone.result.isError, s.sent().length]).toEqual([true, 2])
+    await s.rpc('tools/call', { name: 'reply', arguments: { chat_id: OWNER, text: 'Noted: reports.', buttons: ['A', 'B', 'C'], columns: 2 } })
+    await until(() => s.sent().length === 4, 6000)
+    expect(s.sent().map(c => c.text).slice(2)).toEqual(['Noted: reports.', 'Pick.'])
+    expect(s.sent()[2].reply_markup.inline_keyboard.map((r: { text: string }[]) => r.map(b => b.text))).toEqual([['A', 'B'], ['C']])
+  }, 30000)
+
+  /** The second script with these screens between the name and the last one, at its first question. */
+  async function walk(screens: Record<string, unknown>, o: { voice?: string } = {}) {
+    const v6 = { ...DATA, version: 2, only_for: [OWNER], order: ['S1', ...Object.keys(screens), 'S6'], screens: { ...DATA.screens, ...screens } }
+    const s = start({ token: true, v6, ...o })
+    await s.rpc('initialize', INIT)
+    s.allow()
+    await until(() => s.sent().length === 1, 5000)
+    s.press('ft:S1:skip', 900)
+    await until(() => s.sent().length === 2)
+    const state = () => JSON.parse(readFileSync(join(s.data, 'state', 'onboarding', 'first-talk.json'), 'utf8'))
+    return { ...s, state, reply: (reply_to?: string) => s.rpc('tools/call', { name: 'reply', arguments: { chat_id: OWNER, text: 'Noted.', ...(reply_to ? { reply_to } : {}) } }) }
+  }
+  const skip = { rows: [['skip']], buttons: { skip: { label: t('Skip') } } }
+  const own = { messages: [t('Yours?')], typed: 'any', ...skip }
+  const other = { messages: [t('Sometimes?')], typed: 'words', rows: [['other', 'skip']], buttons: { other: { label: t('Another'), type: t('Say') }, skip: { label: t('Skip') } } }
+  const story = { messages: [t('Tell.')], typed: 'story', ...skip }
+
+  test('v6, a voice Telegram hands over late is the answer at once on work, fun, «home» and «surf» after «another»; the session gets its words later', async () => {
+    const s = await walk({ work: own, fun: own, home: other, surf: other }, { voice: 'I rent out bikes' })
+    let messageId = 901
+    for (const [i, step] of ['work', 'fun', 'home', 'surf'].entries()) {
+      await until(() => s.state().step === step && s.state().open, 8000)
+      if (step === 'home' || step === 'surf') {
+        s.press(`ft:${step}:other`, messageId)
+        await until(() => s.state().telling === true)
+      }
+      const id = s.say({ voice: { file_id: `late${i}`, file_unique_id: `u${i}`, duration: 1 } })
+      await until(() => s.wakes().length === 2 * i + 1, 8000)
+      expect(s.wakes().at(-1).meta).toMatchObject({ message_id: id, voice_pending: '1', first_talk_step: step })
+      expect(s.state().answers[step]).toEqual({ msg: Number(id) })
+      const after = s.state().step
+      expect(after).not.toBe(step)
+      await until(() => s.wakes().length === 2 * i + 2, 10000)
+      expect(s.wakes().at(-1)).toMatchObject({ content: 'I rent out bikes', meta: { message_id: id, voice_late_s: expect.any(String) } })
+      expect(s.state().step).toBe(after)
+      messageId += 1
+    }
+    await until(() => s.sent().length === 6)
+    expect(s.sent().map(c => c.text).slice(1)).toEqual(['Yours?', 'Yours?', 'Sometimes?', 'Sometimes?', 'Pick.'])
+  }, 60000)
+
+  test('v6, rich messages and a slow photo: a story on S5, answers on work and fun; the next question waits for the photo', async () => {
+    const rich = (text: string) => ({ rich_message: { blocks: [{ type: 'paragraph', text }] } })
+    const s = await walk({ S5: story, work: own, fun: own, listen: story })
+    s.say(rich('I build a house'))
+    await until(() => s.wakes().length === 1, 8000)
+    expect(s.wakes()[0].meta).toMatchObject({ first_talk_step: 'S5', first_talk: 'story' })
+    await s.reply()
+    await until(() => s.state().step === 'work' && s.state().open, 8000)
+    s.say({ rich_message: { blocks: [] } }) // nothing to read in it: no answer
+    await until(() => s.wakes().length === 2, 8000)
+    expect(s.wakes()[1].meta).toMatchObject({ unsupported_kind: 'rich_message', first_talk_step: 'work' })
+    expect(s.state().answers.work).toBeUndefined()
+    const work = s.say(rich('I rent out bikes'))
+    await until(() => s.state().answers.work?.msg === Number(work) && s.state().step === 'fun' && s.state().open)
+    const fun = s.say(rich('chess'))
+    await until(() => s.state().answers.fun?.msg === Number(fun) && s.state().step === 'listen' && s.state().open)
+    expect(s.wakes().length).toBe(2) // answers on work and fun wake nobody
+    const report = s.say({ forward_origin: { type: 'hidden_user', sender_user_name: 'x', date: 1 }, ...rich('a report') })
+    await until(() => s.wakes().length === 3, 8000)
+    expect(s.wakes()[2].meta).toMatchObject({ first_talk_step: 'listen', first_talk: 'story', forward_origin: 'forward_hidden_user' })
+    const questions = () => s.sent().filter(c => c.text === 'Pick.').length
+    const photo = s.say({ photo: [{ file_id: 'slow1', file_unique_id: 's1', width: 1, height: 1 }], caption: 'the second half' })
+    await new Promise(r => setTimeout(r, 300))
+    await s.reply(report) // the answer to the first half, the photo still being fetched
+    await until(() => s.wakes().length === 4, 10000)
+    await s.reply(report) // the first half again, the photo is here now
+    await new Promise(r => setTimeout(r, 3500))
+    expect(questions()).toBe(0)
+    await s.reply(photo)
+    await until(() => questions() === 1, 8000)
+  }, 60000)
 
   test('stdin closed while waiting → a clean exit', async () => {
     const s = start()
