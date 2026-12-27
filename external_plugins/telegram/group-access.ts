@@ -248,6 +248,20 @@ export function peopleAllow(people: unknown, senderId: string): boolean {
 }
 
 /**
+ * Who may give tasks in a configured group besides the owner and co-owners, by the rules of the inbound gate:
+ * a team group — `people` (teamMessageDecision); an ordinary one — `allowFrom`, empty = everyone (groupMessageDecision),
+ * and nobody with wakeOnMention:false.
+ */
+export function mayGiveTasks(policy: GroupGatePolicy | undefined): People {
+  if (policy == null) return []
+  if (isTeamGroup(policy)) return peopleList(policy.people)
+  if (policy.wakeOnMention === false) return []
+  const allow = policy.allowFrom ?? []
+  if (!Array.isArray(allow)) return []
+  return allow.length === 0 ? 'all' : allow.filter(id => PERSON_ID.test(id)) // ["none"] = nobody
+}
+
+/**
  * The bound of every `member` wake (attribute member_bound: the sender cannot forge an attribute, a line in the
  * text he could). One fixed sentence; no quote or angle bracket (attribute-safe).
  */

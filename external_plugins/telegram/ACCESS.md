@@ -147,9 +147,6 @@ everyone-may-wake.
   ids as strings. Absent or malformed = nobody extra. Their wake carries
   `group_mode="member"` and `member_bound`, one fixed sentence that limits the
   task to this group's own matters.
-  When somebody new gets this right, the plugin itself writes one line into the
-  owner's DM within seconds, whoever changed the list and however. The rights it
-  has already told about are in `people-told.json` in the state folder.
 - **`requireMention: false`** in a team group: the owner, co-owners and `people`
   wake the assistant with every message of their own, no `@` needed (still not
   forwarded, not via an inline bot). A typed `yes xxxxx` never answers a
@@ -169,6 +166,15 @@ everyone-may-wake.
   It is data for a screen, never a permission.
 - **Setup:** the bot must be a group admin (Step zero above), or its privacy
   mode hides the members' messages.
+
+## The owner is told about new people
+
+When somebody new may give tasks in a group (`people` of a team group, `allowFrom`
+of an ordinary one, empty = everyone), the plugin itself writes one line into the
+owner's DM within seconds, whoever changed the list and however. Taking a right
+away is silent. The rights already seen and the lines not sent yet are in
+`people-told.json` in the state folder; without this file the ordinary groups that
+are already configured are taken as known.
 
 ## Mention detection
 

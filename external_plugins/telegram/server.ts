@@ -1028,17 +1028,20 @@ bot.use(async (ctx, next) => {
   await next()
 })
 
-// Somebody new may give tasks in a team group → one line into the owner's DM (people-notice.ts).
+// Somebody new may give tasks in a group → one line into the owner's DM (people-notice.ts).
 const peopleNotice = createPeopleNotice({
   file: join(STATE_DIR, 'people-told.json'),
-  // loadAccess() gives «no groups» for a broken lock; here nothing may be concluded from it.
-  groups: () => {
-    if (!readLockedAccess) return loadAccess().groups
-    const lock = readLockedAccess()
-    return lock.ok ? lock.access.groups : undefined
+  snapshot: () => {
+    const coOwners = readCoOwners(CO_OWNERS_FILE, line => safeStderr(line + '\n'))
+    if (readLockedAccess) {
+      const lock = readLockedAccess()
+      return lock.ok ? { groups: lock.access.groups, owner: lock.ownerChatId, coOwners } : undefined
+    }
+    // The owner as config.json names them now, and only when this bot already talks to them.
+    const access = loadAccess()
+    const id = userVoiceConfig(homedir()).chatId
+    return { groups: access.groups, owner: id != null && access.allowFrom.includes(id) ? id : undefined, coOwners }
   },
-  ownerId: voiceOwnerId,
-  coOwners: () => readCoOwners(CO_OWNERS_FILE, line => safeStderr(line + '\n')),
   lang: () => uiLangOf(homedir()),
   title: async chat => (await bot.api.getChat(chat)).title,
   name: async (chat, user) => {

@@ -1,15 +1,19 @@
 /**
- * One line into the owner's DM when somebody new may give tasks in a team group (D-1533, owner «Да» on tg 64028):
- * the owner notices a group that was changed without them. Read from the access list in force, so it does not depend on
- * who changed the list or how. Nothing to press.
+ * One line into the owner's DM when somebody new may give tasks in a group (D-1533, owner «Да» on tg 64028): the owner
+ * notices a group that was changed without them. Read from the access list in force, so it does not depend on who
+ * changed the list or how. Nothing to press.
  *
- * STATE_DIR/people-told.json = {groups: {"<chat>": "all" | ["<id>", …]}}: the rights already known. Read once, at start;
- * no file or an unreadable one = nothing known, so a lost file repeats a line and never swallows one. A right is
- * remembered only after its line was sent; a right taken away is forgotten, so giving it again is told again.
+ * Two steps, so that a send that failed never hides the next change: observe() compares the rights with the known ones
+ * on every tick and queues a line per change; each line is then sent on its own schedule.
+ *
+ * STATE_DIR/people-told.json = {groups: {"<chat>": "all" | ["<id>", …]}, waiting: [{chat, people}]}: the rights already
+ * seen and the lines not sent yet. Read once, at start. No file or a broken one = the first start: the rights of
+ * ordinary groups are taken as known (they are older than this file), `people` of a team group are told.
  */
 import { mkdirSync, readFileSync, renameSync, writeFileSync } from 'fs'
 import { dirname } from 'path'
-import { isTeamGroup, peopleList, type GroupGatePolicy, type People } from './group-access'
+import { isUnknownOutcome } from './chat-store'
+import { isTeamGroup, mayGiveTasks, type GroupGatePolicy, type People } from './group-access'
 import { clipUtf16 } from './text-clip'
 import type { UiLang } from './ui-lang'
 
@@ -50,12 +54,17 @@ export function noticeText(lang: UiLang, title: string, who: 'all' | string[], t
   return t.some(g, total > who.length ? `${names} ${t.more} ${total - who.length}` : names)
 }
 
+/** The access list at one moment, everything from one read. */
+export type AccessSnapshot = {
+  groups: Record<string, GroupGatePolicy>
+  owner: string | undefined
+  coOwners: ReadonlySet<string>
+}
+
 export type PeopleNoticeDeps = {
   file: string
-  /** The groups of the access list in force; undefined = not readable now, nothing is concluded from it. */
-  groups: () => Record<string, GroupGatePolicy> | undefined
-  ownerId: () => string | undefined
-  coOwners: () => ReadonlySet<string>
+  /** undefined = the list is not readable now, nothing is concluded from it. */
+  snapshot: () => AccessSnapshot | undefined
   lang: () => UiLang
   /** From Telegram itself, never from a file; may reject. */
   title: (chat: string) => Promise<string | undefined>
@@ -65,67 +74,95 @@ export type PeopleNoticeDeps = {
   now?: () => number
 }
 
+/** A person's id, i.e. their private chat with the bot; a group's id is negative. */
+const PRIVATE_CHAT = /^[1-9][0-9]{4,19}$/
+
+type Waiting = { chat: string; people: People; retryAt: number; sending?: true }
+
 export function createPeopleNotice(deps: PeopleNoticeDeps): { tick: () => Promise<void> } {
   const now = deps.now ?? Date.now
   const known = new Map<string, People>()
-  let busy = false
-  let retryAt = 0
+  let waiting: Waiting[] = []
+  let firstStart = false
+  const rights = (v: unknown): People => (v === 'all' ? v : Array.isArray(v) ? v.filter(x => typeof x === 'string') : [])
   try {
-    const g = (JSON.parse(readFileSync(deps.file, 'utf8')) as { groups?: unknown }).groups
-    if (g == null || typeof g !== 'object') throw new Error('`groups` is not an object')
-    for (const [chat, people] of Object.entries(g)) known.set(chat, peopleList(people))
+    const j = JSON.parse(readFileSync(deps.file, 'utf8')) as { groups?: unknown; waiting?: unknown }
+    if (j.groups == null || typeof j.groups !== 'object') throw new Error('`groups` is not an object')
+    for (const [chat, people] of Object.entries(j.groups)) known.set(chat, rights(people))
+    for (const w of Array.isArray(j.waiting) ? j.waiting : []) {
+      if (typeof w?.chat === 'string' && rights(w.people).length) waiting.push({ chat: w.chat, people: rights(w.people), retryAt: 0 })
+    }
   } catch (err) {
+    firstStart = true
     if ((err as NodeJS.ErrnoException).code !== 'ENOENT') deps.log(`telegram channel: people-told.json unreadable, started anew: ${err}`)
   }
 
-  function remember(chat: string, people: People): void {
-    if (people.length) known.set(chat, people)
-    else known.delete(chat)
+  function save(): void {
     try {
       mkdirSync(dirname(deps.file), { recursive: true, mode: 0o700 })
-      writeFileSync(`${deps.file}.tmp`, JSON.stringify({ groups: Object.fromEntries(known) }, null, 2) + '\n', { mode: 0o600 })
+      const state = { groups: Object.fromEntries(known), waiting: waiting.map(({ chat, people }) => ({ chat, people })) }
+      writeFileSync(`${deps.file}.tmp`, JSON.stringify(state, null, 2) + '\n', { mode: 0o600 })
       renameSync(`${deps.file}.tmp`, deps.file)
     } catch (err) {
-      deps.log(`telegram channel: people-told.json not written (a restart now would repeat the line): ${err}`)
+      deps.log(`telegram channel: people-told.json not written (a restart now may repeat or lose a line): ${err}`)
     }
+  }
+
+  function observe(): void {
+    const s = deps.snapshot()
+    if (!s) return
+    let changed = firstStart
+    for (const chat of new Set([...known.keys(), ...Object.keys(s.groups)])) {
+      const people = mayGiveTasks(s.groups[chat])
+      const before = known.get(chat) ?? []
+      if (String(people) === String(before)) continue
+      changed = true
+      if (people.length) known.set(chat, people)
+      else known.delete(chat)
+      if (before === 'all' || (firstStart && !isTeamGroup(s.groups[chat]))) continue
+      const fresh = people === 'all' ? people : people.filter(id => !before.includes(id) && id !== s.owner && !s.coOwners.has(id))
+      if (fresh.length) waiting.push({ chat, people: fresh, retryAt: 0 })
+    }
+    firstStart = false
+    if (changed) save()
   }
 
   const ask = (p: Promise<string | undefined>) => p.catch(() => undefined)
 
-  async function tell(chat: string, fresh: People): Promise<void> {
-    const owner = deps.ownerId()
-    if (!owner) throw new Error('the owner is unknown')
-    const who = fresh === 'all'
-      ? fresh
-      : await Promise.all(fresh.slice(0, MAX_NAMES).map(async id => (await ask(deps.name(chat, id))) || `id ${id}`))
-    const title = (await ask(deps.title(chat))) || chat
-    await deps.send(owner, noticeText(deps.lang(), title, who, fresh.length))
+  async function deliver(w: Waiting): Promise<void> {
+    w.sending = true
+    try {
+      const who = w.people === 'all'
+        ? w.people
+        : await Promise.all(w.people.slice(0, MAX_NAMES).map(async id => (await ask(deps.name(w.chat, id))) || `id ${id}`))
+      const title = (await ask(deps.title(w.chat))) || w.chat
+      // Read here, with nothing awaited before the send: whoever is the owner at this moment, in their own private chat.
+      const owner = deps.snapshot()?.owner
+      if (!owner || !PRIVATE_CHAT.test(owner)) throw new Error('the owner has no known private chat')
+      await deps.send(owner, noticeText(deps.lang(), title, who, w.people.length))
+    } catch (err) {
+      // Telegram may have delivered it all the same: never sent a second time (README, «A send whose outcome is unknown»).
+      if (!isUnknownOutcome(err)) {
+        w.sending = undefined
+        w.retryAt = now() + RETRY_MS
+        deps.log(`telegram channel: a group's new people are not told to the owner yet, next try in a minute: ${err}`)
+        return
+      }
+      deps.log(`telegram channel: a group's new people: the line may or may not have reached the owner, not sent again: ${err}`)
+    }
+    waiting = waiting.filter(x => x !== w)
+    save()
   }
 
   return {
-    /** Compare the list with what is known. A failed line is tried again in a minute. Never throws. */
+    /** Never throws. Resolves when the lines due now are sent or put off. */
     async tick(): Promise<void> {
-      if (busy || now() < retryAt) return
-      busy = true
       try {
-        const groups = deps.groups()
-        if (!groups) return
-        for (const chat of new Set([...known.keys(), ...Object.keys(groups)])) {
-          const policy = groups[chat]
-          const people = isTeamGroup(policy) ? peopleList(policy.people) : []
-          const before = known.get(chat) ?? []
-          if (String(people) === String(before)) continue
-          const had = (id: string) => before === 'all' || before.includes(id) || id === deps.ownerId() || deps.coOwners().has(id)
-          const fresh = people === 'all' ? (before === 'all' ? [] : people) : people.filter(id => !had(id))
-          if (fresh.length) await tell(chat, fresh)
-          remember(chat, people)
-        }
+        observe()
       } catch (err) {
-        retryAt = now() + RETRY_MS
-        deps.log(`telegram channel: a group's new people are not told to the owner yet, next try in a minute: ${err}`)
-      } finally {
-        busy = false
+        deps.log(`telegram channel: the groups' people not checked: ${err}`)
       }
+      await Promise.all(waiting.filter(w => !w.sending && w.retryAt <= now()).map(deliver))
     },
   }
 }
