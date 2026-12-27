@@ -142,6 +142,28 @@ everyone-may-wake.
   with `contextBuffer` set.
 - **Reactions and buttons:** no reaction and no «Да / Нет» / «Готово» press
   counts in a team group (for anyone); `reply` sends no such buttons there.
+- **`people`** (optional): who else may wake the assistant there — `"all"` (any
+  person; never a bot, an anonymous admin or a channel) or a list of 1–50 user
+  ids as strings. Absent or malformed = nobody extra. Their wake carries
+  `group_mode="member"` and `member_bound`, one fixed sentence that limits the
+  task to this group's own matters.
+- **`requireMention: false`** in a team group: the owner, co-owners and `people`
+  wake the assistant with every message of their own, no `@` needed (still not
+  forwarded, not via an inline bot). A typed `yes xxxxx` never answers a
+  permission request there.
+- **Read only:** add `"postPolicy": "gated"` (see Post-gating above).
+
+```jsonc
+"-1001654782309": { "team": true, "requireMention": true, "allowFrom": ["none"], "people": ["412587349"] }
+```
+
+- **Topics:** a subscription (`topic_watch`, sam-data
+  `state/tg-topic-watches.json`) wakes on each message; with `"every": 15` in its
+  entry — one wake per 15 minutes with the count and the start time. An open
+  packet is kept in `topic-packets.json` in the state folder and survives a restart.
+- **`groups-seen.json`** in the state folder lists the groups the bot is in (50
+  at most: title, topics or not, who added the bot and when, bot admin or not).
+  It is data for a screen, never a permission.
 - **Setup:** the bot must be a group admin (Step zero above), or its privacy
   mode hides the members' messages.
 
@@ -224,6 +246,7 @@ Configure outbound behavior with `/telegram:access set <key> <value>`.
       // true: team group — archive every member, wake only on the install
       // owner's (or a client co-owner's) own explicit @mention; see Team group above. Default (field omittable) = off.
       "team": false
+      // Team group only — "people": "all" or ["<user id>", …]: who else may wake it.
     }
   },
 
