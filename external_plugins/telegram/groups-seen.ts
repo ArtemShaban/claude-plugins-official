@@ -20,6 +20,9 @@ export type SeenChat = {
   admin?: boolean
   /** The bot gets every message there (it is an administrator, or its privacy mode is off); absent = not known. */
   sees_all?: boolean
+  /** ISO: when a `my_chat_member` update turned `sees_all` true; kept while it stays true. Earlier messages the bot
+   *  never got are not a loss (store_completeness.py). */
+  sees_all_since?: string
   seen_at: string // ISO; refreshed at most once an hour
 }
 export type SeenChats = Record<string, SeenChat>
@@ -81,9 +84,11 @@ export function noteSeen(map: SeenChats, u: SeenUpdate, now: Date = new Date(), 
     const all = seesAll(m.new_chat_member.status, privacyOff)
     if (all === undefined) delete next.sees_all
     else next.sees_all = all
+    if (all !== true) delete next.sees_all_since
+    else if (seesAll(m.old_chat_member.status, privacyOff) !== true) next.sees_all_since = new Date(m.date * 1000).toISOString()
   }
   const same = prev != null && prev.title === next.title && prev.forum === next.forum && prev.admin === next.admin &&
-    prev.sees_all === next.sees_all &&
+    prev.sees_all === next.sees_all && prev.sees_all_since === next.sees_all_since &&
     prev.added_by === next.added_by && prev.added_at === next.added_at &&
     now.getTime() - Date.parse(prev.seen_at) < SEEN_REFRESH_MS
   if (same) return base

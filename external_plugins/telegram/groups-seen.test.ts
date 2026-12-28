@@ -15,7 +15,7 @@ const msg = (id: number, over = {}, extra = {}): SeenUpdate => ({ message: { cha
 describe('groups-seen', () => {
   test('the bot is added: title, topics, who and when, admin or not', () => {
     expect(noteSeen({}, member(-1, 5, 'left', 'administrator', { is_forum: true }), T0)).toEqual({
-      '-1': { title: 'Работа', forum: true, admin: true, sees_all: true, added_by: '5', added_at: T0.toISOString(), seen_at: T0.toISOString() },
+      '-1': { title: 'Работа', forum: true, admin: true, sees_all: true, sees_all_since: T0.toISOString(), added_by: '5', added_at: T0.toISOString(), seen_at: T0.toISOString() },
     })
   })
   test('someone else makes it admin later: the adder stays', () => {
@@ -141,6 +141,21 @@ describe('groups-seen sees_all (spec 2026-12-28 P1)', () => {
   test('administrator removed by my_chat_member → false', () => {
     const a = noteSeen({}, member(-1, 5, 'left', 'administrator'), T0, false)
     expect(noteSeen(a, member(-1, 5, 'administrator', 'member'), T0, false)['-1'].sees_all).toBe(false)
+  })
+
+  test('sees_all_since: the moment the bot began to see everything; kept while it does, gone when it does not', () => {
+    const before = noteSeen({}, member(-1, 5, 'left', 'member'), T0, false)
+    expect(before['-1'].sees_all_since).toBeUndefined()
+    const promoted = member(-1, 5, 'member', 'administrator')
+    promoted.my_chat_member!.date += 3600
+    const a = noteSeen(before, promoted, later(60), false)
+    expect(a['-1'].sees_all_since).toBe(later(60).toISOString())
+    const rights = member(-1, 5, 'administrator', 'administrator') // other rights changed
+    rights.my_chat_member!.date += 7200
+    expect(noteSeen(a, rights, later(120), false)['-1'].sees_all_since).toBe(later(60).toISOString())
+    expect(noteSeen(a, msg(-1), later(120), false)['-1'].sees_all_since).toBe(later(60).toISOString())
+    const demoted = noteSeen(a, member(-1, 5, 'administrator', 'member'), later(180), false)['-1']
+    expect('sees_all_since' in demoted).toBe(false)
   })
 
   const run = async (status: () => Promise<unknown>, updates: SeenUpdate[]) => {
