@@ -34,6 +34,8 @@ export function fakeTelegram(firstName: string | undefined = 'Maya') {
     /** Errors to throw, one per send, before the sends succeed again. */
     failSends: [] as unknown[],
     failPhotos: [] as unknown[],
+    /** What each picture was sent as: Telegram plays only an animation. Beside `seen`, which the replay prints. */
+    media: [] as { type: string; file: string }[],
     nextId: 100,
     api: undefined as unknown as Api,
   }
@@ -77,6 +79,7 @@ export function fakeTelegram(firstName: string | undefined = 'Maya') {
     // The message becomes what this call says, buttons included, at the moment it lands.
     editMessageMedia: async (_c: string, id: number, media: any, o: any, signal?: AbortSignal) => {
       calls.push('editMessageMedia')
+      f.media.push({ type: media.type, file: String(media.media.filename ?? 'picture') })
       await lands('editMessageMedia', signal)
       const err = f.failPhotos.shift()
       if (err) throw err

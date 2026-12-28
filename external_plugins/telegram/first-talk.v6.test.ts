@@ -160,6 +160,38 @@ test.skipIf(!real)('the stop file has the name core tells the session', () => {
   expect(readFileSync(join(dirname(real), 'script-v6.md'), 'utf8')).toContain(`state/onboarding/${basename(stopPathOf('/x'))}`)
 })
 
+describe('a picture that moves', () => {
+  const pictures = (ext: string): TalkData => JSON.parse(JSON.stringify(STAND_IN).replaceAll('assets/p.jpg', `assets/p.${ext}`))
+  /** The talk up to «home»: a bar, the line about the last answer, a bold question, buttons. */
+  const upTo = async (ext: string, lang: Lang) => {
+    const w = await at(pictures(ext), 'home', { lang })
+    await until(() => shown(w).every(m => m.picture != null))
+    return w
+  }
+  test.each(['en', 'ru', 'id'] as const)('%s: an .mp4 goes out as an animation, a .jpg as a photo, each with the same words, bold and buttons', async lang => {
+    const [clip, still] = [await upTo('mp4', lang), await upTo('jpg', lang)]
+    expect(new Set(clip.tg.media.map(m => `${m.type} ${m.file}`))).toEqual(new Set(['animation p.mp4']))
+    expect(new Set(still.tg.media.map(m => `${m.type} ${m.file}`))).toEqual(new Set(['photo p.jpg']))
+    const words = (w: W) => shown(w).map(({ at: _at, picture: _picture, ...m }) => m)
+    expect(words(clip)).toEqual(words(still))
+    expect(clip.last()).toMatchObject({ text: want(STAND_IN, 'home', lang, ackOf(STAND_IN, 'eat', 'skip', lang)), bold: expect.any(String), rows: expect.any(Array) })
+  })
+  test('an .mp4 Telegram does not take → the words and the buttons stay, one line with the error', async () => {
+    const w = setup(pictures('mp4'))
+    w.tg.failPhotos = [refusal(400, 'Bad Request: wrong file type')]
+    w.talk.begin()
+    await until(() => events(w).includes('S1 picture'))
+    expect(w.tg.media).toEqual([{ type: 'animation', file: 'p.mp4' }])
+    expect(w.tg.seen[0].picture).toBeUndefined()
+    expect(w.tg.seen[0].text).toBe('Hi. Name?')
+    expect(w.tg.seen[0].rows!.flat().map(b => b.data)).toEqual(['ft:S1:tg', 'ft:S1:skip'])
+    const lines = readFileSync(logPathOf(w.at.home), 'utf8').split('\n').filter(x => x.includes('event=picture'))
+    expect(lines).toEqual([expect.stringMatching(/step=S1 event=picture ms=\d+ err=(?!-)\S+/)])
+    await w.press('tg')
+    expect(w.last().text).toBe(want(STAND_IN, 'S1b', 'en'))
+  })
+})
+
 describe('which script (A2)', () => {
   const first = async (o: Opt) => { const w = await greeted(STAND_IN, o); return [w.tg.seen[0].text, w.state().script] }
   const OLD = ['old name?', DATA_NAME]

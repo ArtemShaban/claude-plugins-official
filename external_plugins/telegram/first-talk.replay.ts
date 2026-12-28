@@ -42,7 +42,8 @@ async function walk(lang: string, answers: Record<string, string[]>): Promise<{ 
     const take = () => { for (const m of tg.seen.slice(copy.length)) copy.push(structuredClone(m)) }
     await answerUntil(w, answers, 'done', async () => {
       const picture = data?.screens[w.state().step]?.picture
-      if (picture && files[picture[lang as 'en']]) await until(() => w.last().picture != null)
+      // The question, not `last()`: after «other» the last message is the one that waits for typing, it has no picture.
+      if (picture && files[picture[lang as 'en']]) await until(() => tg.seen.findLast(m => m.rows)!.picture != null)
       take()
     })
     take()

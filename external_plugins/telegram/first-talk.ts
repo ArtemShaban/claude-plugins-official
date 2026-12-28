@@ -69,6 +69,7 @@ export type TalkWhen = {
 export type TalkScreen = {
   when?: TalkWhen
   progress?: number
+  /** A file of the skill by language: an `.mp4` (a short clip without sound) moves in place, anything else is a still. */
   picture?: Texts
   messages: Texts[]
   /** The question alone, for a repeat; none → the last message. */
@@ -602,7 +603,7 @@ export function createFirstTalk(d: FirstTalkDeps) {
     try {
       await d.api.editMessageMedia(
         owner, id,
-        { type: 'photo', media: new InputFile(picture), caption: body, ...(entities ? { caption_entities: entities } : {}) },
+        { type: picture.endsWith('.mp4') ? 'animation' : 'photo', media: new InputFile(picture), caption: body, ...(entities ? { caption_entities: entities } : {}) },
         carried ? { reply_markup: carried } : {},
         AbortSignal.timeout(d.pictureLimitMs ?? 30_000) as never,
       )

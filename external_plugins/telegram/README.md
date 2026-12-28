@@ -167,7 +167,8 @@ for an answer the script understands; it gets one hand-over at the end.
   after seconds. The name on the first button is the line `- **Person:** …` of sam-data `laws.md`; no line or a
   placeholder → `getChat`.
 - **His face:** the greeting goes out as text with buttons, then the picture is put into the same message
-  (`editMessageMedia`), beside the talk; it fails → the text stays. Before it one bot command is set and deleted
+  (`editMessageMedia`), beside the talk; it fails → the text stays. A `picture` ending in `.mp4` (a short clip, no sound)
+  goes as an animation and moves in place, any other as a photo. Before the picture one bot command is set and deleted
   (`setMyCommands`, `deleteMyCommands`): the change makes a phone with the chat open reload the bot and redraw its avatar.
 - **The second script,** `first-talk-v6.json` beside the first (`version: 2`): played to a new owner whose id its `only_for`
   names, or to every new one when it has no such line; broken or missing → the first script. A begun talk keeps its own file
