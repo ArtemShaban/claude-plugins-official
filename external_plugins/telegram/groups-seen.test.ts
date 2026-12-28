@@ -15,7 +15,7 @@ const msg = (id: number, over = {}, extra = {}): SeenUpdate => ({ message: { cha
 describe('groups-seen', () => {
   test('the bot is added: title, topics, who and when, admin or not', () => {
     expect(noteSeen({}, member(-1, 5, 'left', 'administrator', { is_forum: true }), T0)).toEqual({
-      '-1': { title: 'Работа', forum: true, admin: true, added_by: '5', added_at: T0.toISOString(), seen_at: T0.toISOString() },
+      '-1': { title: 'Работа', forum: true, admin: true, sees_all: true, added_by: '5', added_at: T0.toISOString(), seen_at: T0.toISOString() },
     })
   })
   test('someone else makes it admin later: the adder stays', () => {
@@ -78,6 +78,98 @@ describe('groups-seen', () => {
       expect(logs[0]).not.toContain('Работа')
     } finally {
       rmSync(dir, { recursive: true, force: true })
+    }
+  })
+})
+
+describe('groups-seen sees_all (spec 2026-12-28 P1)', () => {
+  const allAfter = (u: SeenUpdate, privacyOff?: boolean) => noteSeen({}, u, T0, privacyOff)['-1']?.sees_all
+
+  test('administrator with privacy on → true; member with privacy off → true; member with privacy on → false', () => {
+    expect(allAfter(member(-1, 5, 'left', 'administrator'), false)).toBe(true)
+    expect(allAfter(member(-1, 5, 'left', 'member'), true)).toBe(true)
+    expect(allAfter(member(-1, 5, 'left', 'member'), false)).toBe(false)
+    expect(allAfter(member(-1, 5, 'left', 'member'), undefined)).toBeUndefined()
+  })
+
+  test('administrator removed by my_chat_member → false', () => {
+    const a = noteSeen({}, member(-1, 5, 'left', 'administrator'), T0, false)
+    expect(noteSeen(a, member(-1, 5, 'administrator', 'member'), T0, false)['-1'].sees_all).toBe(false)
+  })
+
+  const run = async (status: () => Promise<unknown>, updates: SeenUpdate[], privacyOff = false) => {
+    const dir = mkdtempSync(join(tmpdir(), 'groups-seen-rights-'))
+    const file = join(dir, 'groups-seen.json')
+    const asked: string[] = []
+    const logs: string[] = []
+    const note = createGroupsSeen(file, l => logs.push(l), { privacyOff: () => privacyOff, status: c => { asked.push(c); return status() } })
+    for (const u of updates) note(u)
+    await new Promise(r => setTimeout(r, 20))
+    for (const u of updates) note(u)
+    await new Promise(r => setTimeout(r, 20))
+    const entry = JSON.parse(readFileSync(file, 'utf8')).groups['-1']
+    rmSync(dir, { recursive: true, force: true })
+    return { entry, asked, logs }
+  }
+
+  test('a group first seen by a message is asked about once; the answer is stored', async () => {
+    const r = await run(async () => 'administrator', [msg(-1), msg(-1)])
+    expect(r.asked).toEqual(['-1'])
+    expect(r.entry.sees_all).toBe(true)
+  })
+
+  test('a failed or unreadable answer leaves the value absent and is not asked again in this process', async () => {
+    for (const status of [async () => { throw new Error('400: chat not found') }, async () => true]) {
+      const r = await run(status, [msg(-1)])
+      expect(r.asked).toEqual(['-1'])
+      expect('sees_all' in r.entry).toBe(false)
+      expect(r.logs.join()).not.toContain('Работа')
+    }
+  })
+})
+
+describe('groups-seen sees_all (spec 2026-12-28 P1)', () => {
+  const allAfter = (u: SeenUpdate, privacyOff?: boolean) => noteSeen({}, u, T0, privacyOff)['-1']?.sees_all
+
+  test('administrator with privacy on → true; member with privacy off → true; member with privacy on → false', () => {
+    expect(allAfter(member(-1, 5, 'left', 'administrator'), false)).toBe(true)
+    expect(allAfter(member(-1, 5, 'left', 'member'), true)).toBe(true)
+    expect(allAfter(member(-1, 5, 'left', 'member'), false)).toBe(false)
+    expect(allAfter(member(-1, 5, 'left', 'member'), undefined)).toBeUndefined()
+  })
+
+  test('administrator removed by my_chat_member → false', () => {
+    const a = noteSeen({}, member(-1, 5, 'left', 'administrator'), T0, false)
+    expect(noteSeen(a, member(-1, 5, 'administrator', 'member'), T0, false)['-1'].sees_all).toBe(false)
+  })
+
+  const run = async (status: () => Promise<unknown>, updates: SeenUpdate[]) => {
+    const dir = mkdtempSync(join(tmpdir(), 'groups-seen-rights-'))
+    const file = join(dir, 'groups-seen.json')
+    const asked: string[] = []
+    const logs: string[] = []
+    const note = createGroupsSeen(file, l => logs.push(l), { privacyOff: () => false, status: c => { asked.push(c); return status() } })
+    for (const u of updates) note(u)
+    await new Promise(r => setTimeout(r, 20))
+    for (const u of updates) note(u)
+    await new Promise(r => setTimeout(r, 20))
+    const entry = JSON.parse(readFileSync(file, 'utf8')).groups['-1']
+    rmSync(dir, { recursive: true, force: true })
+    return { entry, asked, logs }
+  }
+
+  test('a group first seen by a message is asked about once; the answer is stored', async () => {
+    const r = await run(async () => 'administrator', [msg(-1), msg(-1)])
+    expect(r.asked).toEqual(['-1'])
+    expect(r.entry.sees_all).toBe(true)
+  })
+
+  test('a failed or unreadable answer leaves the value absent and is not asked again in this process', async () => {
+    for (const status of [async () => { throw new Error('400: chat not found') }, async () => true]) {
+      const r = await run(status, [msg(-1)])
+      expect(r.asked).toEqual(['-1'])
+      expect('sees_all' in r.entry).toBe(false)
+      expect(r.logs.join()).not.toContain('Работа')
     }
   })
 })

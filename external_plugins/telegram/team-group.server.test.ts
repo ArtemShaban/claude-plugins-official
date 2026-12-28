@@ -374,13 +374,13 @@ describe('team group — archive (AC-03, OB-01)', () => {
     expect('via_bot' in line(TEAM, 101)!).toBe(false)
   })
 
-  test('r1 f3: dice / game / story / paid media / animation / venue — one line each, with their kind; service and other-group not archived', () => {
+  test('r1 f3: dice / game / story / paid media / animation / venue — one line each, with their kind; service not archived; another configured group too (tg 65768)', () => {
     expect([115, 116, 117, 118].map(id => line(TEAM, id)!.kind)).toEqual(['dice', 'game', 'story', 'paid_media'])
     expect(line(TEAM, 115)!.text).toBe('(dice)')
     expect(line(TEAM, 119)!.kind).toBe('document') // an animation carries document too: that handler archives it
     expect(line(TEAM, 121)!.kind).toBe('location')
     expect(line(TEAM, 122)).toBeUndefined()
-    expect(line(OLD, 123)).toBeUndefined()
+    expect(line(OLD, 123)).toMatchObject({ kind: 'dice', text: '(dice)' })
   })
 
   test('author fields: sender_id, senderName, sender_display', () => {
@@ -460,15 +460,12 @@ describe('team group — kept files (AC-05, OB-02)', () => {
     expect(kept(TEAM)).toContain('111.jpg')
   })
 
-  test('his delivered voice → not kept in the store (delivery keeps it, as today)', () => {
-    expect(kept(TEAM).filter(n => n.startsWith('109.'))).toEqual([])
+  test('his delivered voice in a group → kept in the store too (tg 65768)', () => {
+    expect(kept(TEAM)).toContain('109.oga')
   })
 
-  test('rr3-1: his archive-only voice and photo rows carry archive_only:true (the catch-up retry signal); delivered and member rows do not', () => {
-    expect(line(TEAM, 106)?.archive_only).toBe(true)
-    expect(line(TEAM, 111)?.archive_only).toBe(true)
-    expect('archive_only' in (line(TEAM, 109) ?? {})).toBe(false)
-    expect('archive_only' in (line(TEAM, 105) ?? {})).toBe(false)
+  test('no row carries archive_only any more: every group file of his is kept', () => {
+    for (const id of [105, 106, 109, 111]) expect('archive_only' in (line(TEAM, id) ?? {})).toBe(false)
   })
 
   test('r1 f4: the archive append threw, the keeper still kept his no-@ voice', () => {

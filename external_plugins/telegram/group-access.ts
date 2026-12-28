@@ -133,8 +133,7 @@ export function isTeamGroup(policy: GroupGatePolicy | null | undefined): boolean
   return policy != null && policy.team === true
 }
 
-// Exported for gate()'s archive signal (D-520): a configured group's message from
-// an allowed sender is archived even when groupMessageDecision() drops it.
+// Who may wake there. Archiving does not read it: every member of a configured group is archived (server.ts gate()).
 export function groupSenderAllowed(policy: GroupGatePolicy, senderId: string): boolean {
   const groupAllowFrom = policy.allowFrom ?? []
   return groupAllowFrom.length === 0 || groupAllowFrom.includes(senderId)

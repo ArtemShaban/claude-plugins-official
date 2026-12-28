@@ -204,12 +204,21 @@ export function createTelegramDownloader(opts: DownloaderOpts) {
     const parsed = await body(() => gfRes.json() as Promise<unknown>, signal).catch(err => {
       if ((err as Error).name === 'AbortError') throw err
       // Not JSON (a proxy page): classify by the HTTP status only.
-      throw new TelegramDownloadError(`getFile failed: HTTP ${gfRes.status}`, { error_code: httpCode(gfRes.status) })
+      throw new TelegramDownloadError(`getFile failed: HTTP ${gfRes.status}`, {
+        code: `getfile_http_${gfRes.status}`,
+        error_code: httpCode(gfRes.status),
+      })
     })
-    const r = parsed as { ok?: unknown; error_code?: unknown; result?: { file_path?: unknown; file_size?: unknown; file_unique_id?: unknown } }
+    const r = parsed as { ok?: unknown; error_code?: unknown; description?: unknown; result?: { file_path?: unknown; file_size?: unknown; file_unique_id?: unknown } }
     if (r?.ok !== true || r.result == null || typeof r.result !== 'object') {
       const code = httpCode(r?.error_code) ?? httpCode(gfRes.status)
-      throw new TelegramDownloadError(`getFile failed: HTTP ${code ?? 'unknown'}`, code != null ? { error_code: code } : {})
+      // getFile's own 20 MB limit: the same verdict as a size we see ourselves. The text is matched here and goes nowhere.
+      if (code === 400 && typeof r?.description === 'string' && /file is too big/i.test(r.description)) return { status: 'too_big' }
+      // The lowercase code is the class of a `.missing` reason (chat-store errorClassOf); the voice log reads error_code.
+      throw new TelegramDownloadError(`getFile failed: HTTP ${code ?? 'unknown'}`, {
+        code: `getfile_http_${code ?? 'unknown'}`,
+        ...(code != null ? { error_code: code } : {}),
+      })
     }
     st.gf_ms = now() - t0
     const filePath = typeof r.result.file_path === 'string' ? r.result.file_path : ''
@@ -278,7 +287,7 @@ export function createTelegramDownloader(opts: DownloaderOpts) {
           })
       }, probeAfterMs)
       capTimer = setTimeout(
-        () => finish(() => reject(new TelegramDownloadError(`telegram file download timed out after ${capMs}ms`))),
+        () => finish(() => reject(new TelegramDownloadError(`telegram file download timed out after ${capMs}ms`, { code: 'download_timeout' }))),
         capMs,
       )
     })

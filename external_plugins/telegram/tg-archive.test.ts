@@ -323,10 +323,12 @@ describe('server.ts archives every allowed inbound message (end-to-end)', () => 
     expect(res.buffer('-1002').map(b => b.text)).toEqual(['group buffered'])
   }, 20000)
 
-  test('criterion 2: stranger DM (allowlist), unconfigured group, outsider in a configured group -> 0 lines', async () => {
+  test('criterion 2: stranger DM (allowlist), unconfigured group -> 0 lines; an outsider in a configured group -> archived, never delivered (tg 65768)', async () => {
     const res = await get()
-    for (const t of ['dm stranger', 'group unconfigured', 'group outsider']) expect(linesWith(res, t)).toEqual([])
-    expect(Object.keys(res.archiveFiles).some(k => k.startsWith('-1009/') || k.startsWith('-1004/') || k.startsWith('222/'))).toBe(false)
+    for (const t of ['dm stranger', 'group unconfigured']) expect(linesWith(res, t)).toEqual([])
+    expect(Object.keys(res.archiveFiles).some(k => k.startsWith('-1009/') || k.startsWith('222/'))).toBe(false)
+    expect(linesWith(res, 'group outsider').length).toBe(1)
+    expect(res.notifications.map(n => n.content)).not.toContain('group outsider')
   }, 20000)
 
   test('criterion 4: fields — ts/senderName/text equal the buffer entry; chat_id, msg_id, sender_id, kind; optional thread_id/file_id', async () => {
@@ -521,12 +523,11 @@ describe('D-520 Q1: location, contact and poll are accepted and archived', () =>
     }
   }, 20000)
 
-  test('A3: stranger DM (allowlist), unconfigured group, outsider in a configured group -> not delivered, 0 lines', async () => {
+  test('A3: stranger DM (allowlist), unconfigured group -> not delivered, 0 lines; an outsider in a configured group -> archived, not delivered', async () => {
     const res = await get()
-    for (const chat of ['222', '-1009', '-1004']) {
-      expect(linesIn(res, chat), chat).toEqual([])
-      expect(res.notifications.filter(n => n.meta.chat_id === chat), chat).toEqual([])
-    }
+    for (const chat of ['222', '-1009', '-1004']) expect(res.notifications.filter(n => n.meta.chat_id === chat), chat).toEqual([])
+    for (const chat of ['222', '-1009']) expect(linesIn(res, chat), chat).toEqual([])
+    expect(linesIn(res, '-1004').length).toBe(3)
   }, 20000)
 
   test('A4: injection-shaped contact / poll text is delivered and archived verbatim; meta keys = a plain text message', async () => {

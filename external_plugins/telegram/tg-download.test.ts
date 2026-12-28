@@ -7,6 +7,7 @@ import { createServer, type IncomingMessage, type Server, type ServerResponse } 
 import type { AddressInfo, Socket } from 'node:net'
 import { createTelegramDownloader, DOWNLOAD_CAP_MS, PROBE_AFTER_MS, TelegramDownloadError, TRANSFER_CEILING_BYTES } from './tg-download'
 import { voiceErrorClass } from './voice-delivery'
+import { errorClassOf } from './chat-store'
 
 const TOKEN = '123456789:AAH-SECRET-fake-token-for-tests'
 const SECRET = 'SECRET-fake-token'
@@ -299,5 +300,38 @@ describe('the bot token never leaves in an error or the journal', () => {
       expect(leaks(e)).toBe(false)
     }
     expect(JSON.stringify(journal)).not.toContain(SECRET)
+  })
+})
+
+describe('the reason of a refused download (spec 2026-12-28 group-archive-complete P4, AC 12)', () => {
+  const refuse = (status: number, description: string): Handler => (_k, _n, _req, res) => {
+    res.statusCode = status
+    res.setHeader('content-type', 'application/json')
+    res.end(JSON.stringify({ ok: false, error_code: status, description }))
+  }
+
+  test('getFile 400 «file is too big» → the too_big result, no file GET', async () => {
+    const f = await fakeApi(refuse(400, 'Bad Request: file is too big'))
+    const d = createTelegramDownloader({ token: TOKEN, origin: f.origin, probe })
+    expect((await d.downloadTelegramFile('F')).status).toBe('too_big')
+    expect(f.requests.length).toBe(1)
+  })
+
+  test('another refusal → a class with the HTTP number; the voice log class is unchanged; no Telegram text or token', async () => {
+    const f = await fakeApi(refuse(400, 'Bad Request: PRIVATE-TELEGRAM-TEXT'))
+    const d = createTelegramDownloader({ token: TOKEN, origin: f.origin, probe })
+    const err = await d.downloadTelegramFile('F').then(() => null, e => e as TelegramDownloadError)
+    expect(err?.code).toBe('getfile_http_400')
+    expect(voiceErrorClass(err)).toBe('http_400')
+    expect(errorClassOf(err)).toBe('getfile_http_400')
+    expect(JSON.stringify({ ...err, message: err!.message, stack: err!.stack })).not.toMatch(/PRIVATE-TELEGRAM-TEXT|SECRET-fake-token/)
+  })
+
+  test('the download time limit → its own class; the voice log class stays timeout', async () => {
+    const f = await fakeApi(never)
+    const d = createTelegramDownloader({ token: TOKEN, origin: f.origin, probe, capMs: 100 })
+    const err = await d.downloadTelegramFile('F').then(() => null, e => e as TelegramDownloadError)
+    expect(errorClassOf(err)).toBe('download_timeout')
+    expect(voiceErrorClass(err)).toBe('timeout')
   })
 })

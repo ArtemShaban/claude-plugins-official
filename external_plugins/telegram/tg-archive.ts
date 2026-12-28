@@ -51,11 +51,8 @@ export type ArchiveLine = {
   sender_display?: string
   /** r1 f1: an inline-bot result — «@<bot username>», else the bot's id; that bot wrote the text. */
   via_bot?: string
-  /**
-   * rr3-1 (AC-05): his own voice / photo that did NOT wake the session (no `@` in a team group, any group
-   * drop / buffer). Delivery does not keep it, so the store must — written in the same append as the row,
-   * so catch-up can always tell it from a delivered one. Absent on every other line.
-   */
+  /** Old rows only (rr3-1: his own voice / photo that did not wake the session). Not written since 0.0.64: every
+   *  group file of his is kept, so no reader of the plugin needs the mark. */
   archive_only?: true
   /** Topic-name spec §2.3: the forum topic's name when the plugin knows it (topicNameMeta); same value as the wake. */
   topic_name?: string

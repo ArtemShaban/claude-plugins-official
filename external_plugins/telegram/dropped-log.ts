@@ -2,8 +2,10 @@
  * D-1178 — one value-free line per inbound message the plugin receives but does NOT write to the
  * inbound archive (sam-data state/tg-archive). Purpose: the next store-completeness id gap can be
  * explained from disk. Fields: {ts, msg_id, chat_class, chat_type, kind, reason}. Never text, never a
- * sender or chat id. `chat_type` (store-completeness, 08.12): private | group | supergroup | channel, else
+ * sender or a person's chat id. `chat_type` (store-completeness, 08.12): private | group | supergroup | channel, else
  * null — bot-sequence ids and supergroup ids overlap, so the checker needs it to trust a line.
+ * `chat_id` — a supergroup's line only: every supergroup numbers its messages from 1, so without the chat a pin in
+ * one group would hide a loss in another. Private and basic-group lines carry no id.
  * `kind` is the NAME of the message's content field (e.g. pinned_message, dice, text).
  *
  * File: <TELEGRAM_STATE_DIR>/dropped.log (default ~/.claude/channels/telegram/dropped.log), JSONL,
@@ -49,7 +51,7 @@ export function droppedLogPath(stateDir: string): string {
 
 export function logDropped(
   stateDir: string,
-  msg: { message_id?: number } | undefined,
+  msg: { message_id?: number; chat?: { id: number } } | undefined,
   chatClass: ChatClass,
   reason: DropReason,
   onError: (line: string) => void,
@@ -62,6 +64,7 @@ export function logDropped(
     chat_type: chatType != null && CHAT_TYPES.has(chatType) ? chatType : null,
     kind: messageKind(msg),
     reason,
+    ...(chatType === 'supergroup' && msg?.chat?.id != null ? { chat_id: String(msg.chat.id) } : {}),
   }
   try {
     appendFileSync(droppedLogPath(stateDir), JSON.stringify(rec) + '\n', { mode: 0o600 })

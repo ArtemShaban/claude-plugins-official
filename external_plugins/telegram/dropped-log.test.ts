@@ -18,3 +18,19 @@ test('chat_type: the four Telegram chat types pass; an unknown or absent type is
   const got = readFileSync(droppedLogPath(dir), 'utf8').trim().split('\n').map(l => JSON.parse(l).chat_type)
   expect(got).toEqual(['private', 'group', 'supergroup', 'channel', null, null])
 })
+
+test('chat_id: a supergroup line only; private and basic-group lines carry no id', () => {
+  for (const [i, t] of (['private', 'group', 'supergroup', 'channel'] as const).entries()) {
+    logDropped(dir, { message_id: i + 1, chat: { id: -1001234 } }, 'other', 'no-handler', () => {}, t)
+  }
+  const got = readFileSync(droppedLogPath(dir), 'utf8').trim().split('\n').map(l => JSON.parse(l).chat_id)
+  expect(got).toEqual([undefined, undefined, '-1001234', undefined])
+})
+
+test('chat_id: a supergroup line only; private and basic-group lines carry no id', () => {
+  for (const [i, t] of (['private', 'group', 'supergroup', 'channel'] as const).entries()) {
+    logDropped(dir, { message_id: i + 1, chat: { id: -1001234 } }, 'other', 'no-handler', () => {}, t)
+  }
+  const got = readFileSync(droppedLogPath(dir), 'utf8').trim().split('\n').map(l => JSON.parse(l).chat_id)
+  expect(got).toEqual([undefined, undefined, '-1001234', undefined])
+})

@@ -16,13 +16,14 @@
 //    line per picture), and the reply tool's photo is copied beside it, into <chat>/files/unconfirmed-<ts digits>.<ext>.
 // 2. Kept files. keep() saves a Telegram file to <root>/<chat>/files/<msg_id>.<ext>
 //    (idempotent, ≤ 20 MB, tmp + rename, 0600). Never throws.
-// 3. Start-up catch-up: kept files for stored lines of the last 90 days, and one
+// 3. Start-up catch-up: kept files for stored lines (in and out) of the last 90 days, and one
 //    `backfilled` out line per secretary draft that was sent before this module.
+//    Hourly (retryMissing): the failed files of the last 24 h.
 //
 // Pure fs + injected effects (the Bot API download is server.ts's), so it is unit-testable.
 
 import { appendFileSync, chmodSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'fs'
-import { extname, join } from 'path'
+import { basename, extname, join } from 'path'
 import { randomBytes } from 'crypto'
 import type { Transformer } from 'grammy'
 import { archiveChatDir, ensureChatDir, outFilePath, type ArchiveLine } from './tg-archive'
@@ -491,9 +492,10 @@ function writeKept(dir: string, name: string, bytes: Uint8Array): string {
   return final
 }
 
-/** His own voice and photo in a bot chat: delivery already keeps them (inbox + owner-log-media, D-197). */
-export function isOwnDeliveredMedia(kind: string, senderId: string, ownerId: string | undefined): boolean {
-  return ownerId != null && senderId === ownerId && (kind === 'voice' || kind === 'photo')
+/** His own voice and photo in his DM with the bot: delivery already keeps them (inbox + owner-log-media, D-197). In a
+ *  group they are kept like everybody's (tg 65768). */
+export function isOwnDeliveredMedia(kind: string, senderId: string, ownerId: string | undefined, chatId: string): boolean {
+  return ownerId != null && senderId === ownerId && chatId === ownerId && (kind === 'voice' || kind === 'photo')
 }
 
 export type Keeper = {
@@ -610,11 +612,83 @@ export type CatchUpDeps = {
   days?: number
 }
 
+/** One chat's files/ folder, listed once per pass: the msg ids that have bytes and those with a reason file. */
+function filesIndex(root: string, chatId: string): { bytes: Set<number>; missing: Set<number> } {
+  const bytes = new Set<number>()
+  const missing = new Set<number>()
+  try {
+    const dir = keptFilesDir(root, chatId)
+    for (const d of [root, archiveChatDir(root, chatId), dir]) realDir(d)
+    for (const e of readdirSync(dir, { withFileTypes: true })) {
+      const m = /^(\d+)\.(.+)$/.exec(e.name) // a tmp file starts with a dot
+      if (m && e.isFile()) (m[2] === 'missing' ? missing : bytes).add(Number(m[1]))
+    }
+  } catch {} // absent, or not a real directory: nothing there
+  return { bytes, missing }
+}
+
+/** `too_big` never changes: Telegram will not give that file, so no pass asks again. */
+function isFinal(root: string, chatId: string, msgId: number): boolean {
+  try {
+    const path = join(keptFilesDir(root, chatId), missingFileName(msgId))
+    return (JSON.parse(readFileSync(path, 'utf8')) as { error_class?: unknown }).error_class === 'too_big'
+  } catch {
+    return false
+  }
+}
+
+/** The rows of a chat's month files (in and out) that name a file, not older than `cutoff`. */
+function* fileRows(dir: string, cutoff: string): Generator<ArchiveLine> {
+  const firstMonth = cutoff.slice(0, 7)
+  for (const name of readdirSync(dir).filter(n => (MONTH_FILE.test(n) || OUT_FILE.test(n)) && n.slice(0, 7) >= firstMonth).sort()) {
+    for (const l of readJsonLines<ArchiveLine>(join(dir, name))) {
+      if (l.file_id && l.msg_id != null && typeof l.ts === 'string' && l.ts >= cutoff) yield l
+    }
+  }
+}
+
+export const RETRY_HOURS = 24
+
+/**
+ * Hourly, inside the plugin (tg 65780 «бот попробует ещё раз»): the files that failed, of messages younger than 24 h.
+ * Only a chat with a reason file that is not final has its month files read. Older ones wait for the start-up pass.
+ * Never throws.
+ */
+export async function retryMissing(
+  deps: Pick<CatchUpDeps, 'archiveRoot' | 'businessRoot' | 'ownerId' | 'keeper' | 'log' | 'now'>,
+): Promise<{ kept: number; failed: number }> {
+  const now = deps.now ?? (() => new Date())
+  const cutoff = new Date(now().getTime() - RETRY_HOURS * 3_600_000).toISOString()
+  let kept = 0
+  let failed = 0
+  for (const [root, isArchive] of [[deps.archiveRoot, true], [deps.businessRoot, false]] as const) {
+    if (!root) continue
+    try {
+      for (const dir of chatDirs(root)) {
+        const chat = basename(dir)
+        const wanted = new Set([...filesIndex(root, chat).missing].filter(id => !isFinal(root, chat, id)))
+        if (!wanted.size) continue
+        for (const l of fileRows(dir, cutoff)) {
+          if (!wanted.has(l.msg_id!) || (isArchive && isOwnDeliveredMedia(l.kind, l.sender_id, deps.ownerId, l.chat_id))) continue
+          wanted.delete(l.msg_id!)
+          if (await deps.keeper.keep(root, l.chat_id, l.msg_id!, l.file_id!)) kept++
+          else failed++
+        }
+      }
+    } catch (err) {
+      try { deps.log(storeErrorLine('tg-file-retry', err, 'hourly file retry stopped for this store', now())) } catch {}
+    }
+  }
+  if (kept || failed) {
+    try { deps.log(`telegram channel: hourly file retry: kept ${kept}, not kept ${failed}\n`) } catch {}
+  }
+  return { kept, failed }
+}
+
 /** One pass per plugin start; idempotent. Serial downloads. Never throws. */
 export async function catchUp(deps: CatchUpDeps): Promise<{ kept: number; backfilled: number }> {
   const now = deps.now ?? (() => new Date())
   const cutoff = new Date(now().getTime() - (deps.days ?? CATCH_UP_DAYS) * 86_400_000).toISOString()
-  const firstMonth = cutoff.slice(0, 7)
   let kept = 0
   let backfilled = 0
   const log = (err: unknown, action: string) => {
@@ -624,20 +698,24 @@ export async function catchUp(deps: CatchUpDeps): Promise<{ kept: number; backfi
   for (const [root, isArchive] of [[deps.archiveRoot, true], [deps.businessRoot, false]] as const) {
     if (!root) continue
     try {
+      // Each files/ folder is listed once, not once per row: a listing per row would freeze the channel for seconds.
+      const index = new Map<string, ReturnType<typeof filesIndex>>()
       for (const dir of chatDirs(root)) {
-        for (const name of readdirSync(dir).filter(n => MONTH_FILE.test(n) && n.slice(0, 7) >= firstMonth).sort()) {
-          for (const l of readJsonLines<ArchiveLine>(join(dir, name))) {
-            if (!l.file_id || l.msg_id == null || typeof l.ts !== 'string' || l.ts < cutoff) continue
-            // His own voice / photo: delivery keeps them, so skipped — unless the row itself says it is
-            // ARCHIVE-ONLY (`archive_only`, his no-@ voice in a team group; rr3-1): then retried like anyone's
-            // until it has bytes, whatever stopped the live keep (a failure, a crash mid-download, rr2-2).
-            if (isArchive && isOwnDeliveredMedia(l.kind, l.sender_id, deps.ownerId) && l.archive_only !== true) continue
-            if (keptFilePath(root, l.chat_id, l.msg_id)) {
-              // r1 f12: bytes next to a stale reason file → keep()'s fast path removes it (no download, not counted)
-              if (existsSync(join(keptFilesDir(root, l.chat_id), missingFileName(l.msg_id)))) await deps.keeper.keep(root, l.chat_id, l.msg_id, l.file_id)
-              continue
-            }
-            if (await deps.keeper.keep(root, l.chat_id, l.msg_id, l.file_id)) kept++
+        for (const l of fileRows(dir, cutoff)) {
+          if (isArchive && isOwnDeliveredMedia(l.kind, l.sender_id, deps.ownerId, l.chat_id)) continue
+          let files = index.get(l.chat_id)
+          if (!files) index.set(l.chat_id, (files = filesIndex(root, l.chat_id)))
+          const id = l.msg_id!
+          if (files.bytes.has(id)) {
+            // r1 f12: bytes next to a stale reason file → keep()'s fast path removes it (no download, not counted)
+            if (files.missing.delete(id)) await deps.keeper.keep(root, l.chat_id, id, l.file_id!)
+            continue
+          }
+          if (files.missing.has(id) && isFinal(root, l.chat_id, id)) continue
+          if (await deps.keeper.keep(root, l.chat_id, id, l.file_id!)) {
+            kept++
+            files.bytes.add(id)
+            files.missing.delete(id)
           }
         }
       }

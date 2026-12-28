@@ -1,7 +1,8 @@
 /**
  * The groups the bot is in (Sam App «Группы», sam-data dev/analysis/2026-12-25-samapp-groups-architect.md P2):
- * STATE_DIR/groups-seen.json = {groups: {"<chat>": SeenChat}}, 50 at most, atomic replace. Data for the screen, NEVER a
- * permission: nothing in this plugin reads it to decide anything. Sources: `my_chat_member` and any group message.
+ * STATE_DIR/groups-seen.json = {groups: {"<chat>": SeenChat}}, 50 at most, atomic replace. Data for the screen and for
+ * core tools/store_completeness.py (`sees_all`), NEVER a permission: nothing in this plugin reads it to decide
+ * anything. Sources: `my_chat_member`, any group message, and one getChatMember per group whose `sees_all` is unknown.
  *
  * `added_by` / `added_at` / `admin` are absent when unknown (the group was first seen by a message, e.g. before this
  * file existed). The bot left → the entry goes. The group changed its number → only the new one stays, with the old
@@ -17,6 +18,8 @@ export type SeenChat = {
   added_by?: string
   added_at?: string // ISO
   admin?: boolean
+  /** The bot gets every message there (it is an administrator, or its privacy mode is off); absent = not known. */
+  sees_all?: boolean
   seen_at: string // ISO; refreshed at most once an hour
 }
 export type SeenChats = Record<string, SeenChat>
@@ -44,8 +47,14 @@ function moved(map: SeenChats, from: string, to: string): SeenChats {
   return { ...rest, [to]: { ...oldRest, ...rest[to], ...(added_by != null ? { added_by, added_at } : {}) } }
 }
 
+/** `sees_all` from the bot's own member status; `privacyOff` = getMe's can_read_all_group_messages. */
+function seesAll(status: unknown, privacyOff: boolean | undefined): boolean | undefined {
+  if (status === 'administrator' || status === 'creator') return true
+  return status === 'member' || status === 'restricted' ? privacyOff : undefined
+}
+
 /** The map after one update; the SAME object when nothing is worth a write. */
-export function noteSeen(map: SeenChats, u: SeenUpdate, now: Date = new Date()): SeenChats {
+export function noteSeen(map: SeenChats, u: SeenUpdate, now: Date = new Date(), privacyOff?: boolean): SeenChats {
   const src = u.my_chat_member ?? u.message
   if (!src || !isGroup(src.chat)) return map
   const id = String(src.chat.id)
@@ -68,7 +77,13 @@ export function noteSeen(map: SeenChats, u: SeenUpdate, now: Date = new Date()):
       : {}),
     seen_at: now.toISOString(),
   }
+  if (m) {
+    const all = seesAll(m.new_chat_member.status, privacyOff)
+    if (all === undefined) delete next.sees_all
+    else next.sees_all = all
+  }
   const same = prev != null && prev.title === next.title && prev.forum === next.forum && prev.admin === next.admin &&
+    prev.sees_all === next.sees_all &&
     prev.added_by === next.added_by && prev.added_at === next.added_at &&
     now.getTime() - Date.parse(prev.seen_at) < SEEN_REFRESH_MS
   if (same) return base
@@ -89,18 +104,44 @@ function load(file: string, log: (line: string) => void): SeenChats {
   }
 }
 
-/** Never throws: a failed write is one log line and is tried again on the next change. */
-export function createGroupsSeen(file: string, log: (line: string) => void): (u: SeenUpdate) => void {
+export type BotRights = {
+  /** getMe's can_read_all_group_messages: the bot's privacy mode is off. */
+  privacyOff: () => boolean | undefined
+  /** The bot's own member status in a chat (getChatMember). */
+  status: (chat: string) => Promise<unknown>
+}
+
+/**
+ * Never throws: a failed write is one log line and is tried again on the next change. A group whose `sees_all` is
+ * unknown is asked about once per process; a failed question leaves the value absent.
+ */
+export function createGroupsSeen(file: string, log: (line: string) => void, bot?: BotRights): (u: SeenUpdate) => void {
   let map: SeenChats | undefined
+  const asked = new Set<string>()
+  const write = (next: SeenChats) => {
+    mkdirSync(dirname(file), { recursive: true, mode: 0o700 })
+    writeFileSync(`${file}.tmp`, JSON.stringify({ groups: next }, null, 2) + '\n', { mode: 0o600 })
+    renameSync(`${file}.tmp`, file)
+    map = next
+  }
+  const ask = (id: string) => {
+    if (!bot || asked.has(id) || !map?.[id] || map[id].sees_all !== undefined) return
+    asked.add(id)
+    void (async () => {
+      const all = seesAll(await bot.status(id), bot.privacyOff())
+      const entry = map?.[id]
+      // A my_chat_member update that came meanwhile wins over this answer.
+      if (all === undefined || !entry || entry.sees_all !== undefined) return
+      write({ ...map, [id]: { ...entry, sees_all: all } })
+    })().catch(() => log("telegram channel: groups-seen: the bot's rights in a group were not read or written"))
+  }
   return u => {
     try {
       map ??= load(file, log)
-      const next = noteSeen(map, u)
-      if (next === map) return
-      mkdirSync(dirname(file), { recursive: true, mode: 0o700 })
-      writeFileSync(`${file}.tmp`, JSON.stringify({ groups: next }, null, 2) + '\n', { mode: 0o600 })
-      renameSync(`${file}.tmp`, file)
-      map = next
+      const next = noteSeen(map, u, new Date(), bot?.privacyOff())
+      if (next !== map) write(next)
+      const chat = u.my_chat_member?.chat ?? u.message?.chat
+      if (chat) ask(String(u.message?.migrate_to_chat_id ?? chat.id))
     } catch (err) {
       log(`telegram channel: groups-seen.json not written: ${err}`)
     }

@@ -45,7 +45,6 @@ import {
   explicitBotMention,
   groupMessageDecision,
   groupReactionAllowed,
-  groupSenderAllowed,
   isTeamGroup,
   MEMBER_BOUND,
   recordSeenGroup,
@@ -70,7 +69,7 @@ import { packetWakeLine as topicPacketLine, topicWatch, wakeLine as topicWakeLin
 import { createTopicPackets } from './topic-packets'
 import { createGroupsSeen } from './groups-seen'
 import { CHECK_MS as PEOPLE_CHECK_MS, createPeopleNotice } from './people-notice'
-import { catchUp, createKeeper, createOutStore, isOwnDeliveredMedia, isUnknownOutcome, rememberPhotoSource, rememberRichOriginal, type Download } from './chat-store'
+import { catchUp, createKeeper, createOutStore, isOwnDeliveredMedia, isUnknownOutcome, rememberPhotoSource, rememberRichOriginal, retryMissing, type Download } from './chat-store'
 import { clipUtf16, safeName } from './text-clip'
 import { CO_OWNERS_FILE, SUFFIX_BUTTONS_NOT_HERE, SUFFIX_BUTTONS_OFF, SUFFIX_BUTTONS_ON, SUFFIX_DONE_NOT_HERE, SUFFIX_DONE_OFF, SUFFIX_DONE_ON, SUFFIX_NOT_HERE, SUFFIX_OFF, SUFFIX_ON, buttonsCanCount, choicesKeyboard, createButtonsLog, doneKeyboard, handleYesNoPress, readCoOwners, settingOn, suffixDoneAuto, wantsButtons, wantsColumns, wantsDoneButton, wantsYesNo, yesNoButtonsOn, yesNoKeyboard } from './yes-no'
 import { QUEUE_KEYBOARD_SWITCH, queueKeyboardFor } from './queue-keyboard'
@@ -491,6 +490,7 @@ function othersKeep(ctx: Context, fileId: string, size: number | undefined): (()
   return () => keeper.keep(root, chatId, msgId, fileId, size)
 }
 let storeCatchUpDone = false
+const FILE_RETRY_MS = 3_600_000 // chat-store.ts retryMissing
 let botUsername = ''
 // The bot's own user id (set in bot.start onStart); the secretary refuses to send while it is unknown.
 let botUserId: string | undefined
@@ -781,8 +781,8 @@ function pruneExpired(a: Access): boolean {
 type GateResult =
   // member:true = a team group's wake by someone `people` lets in, not by the owner or a co-owner.
   | { action: 'deliver'; access: Access; member?: true }
-  // allowed:true = a configured group's allowed sender whose message is not
-  // delivered or buffered (no mention, no contextBuffer) — archived only (D-520).
+  // allowed:true = a configured group's message that is not delivered or buffered
+  // (no mention, no contextBuffer, or a sender who may not wake) — archived only (D-520, tg 65768).
   | { action: 'drop'; allowed?: true }
   // Configured group + contextBuffer:true + would-otherwise-drop-for-no-
   // mention — see the group-chatType branch in gate() below and group-buffer.ts.
@@ -881,7 +881,8 @@ function gate(ctx: Context): GateResult {
       isMentioned(ctx, access.mentionPatterns),
     )
     if (decision === 'deliver') return { action: 'deliver', access }
-    if (decision === 'drop' && groupSenderAllowed(policy, senderId)) return { action: 'drop', allowed: true }
+    // A configured group archives every member (tg 25504, 65768), whoever may wake: a drop is archive-only.
+    if (decision === 'drop') return { action: 'drop', allowed: true }
     return { action: decision }
   }
 
@@ -1022,7 +1023,10 @@ if (readLockedAccess) {
 }
 
 // The groups the bot is in, for the «Группы» screen (groups-seen.ts): data, never a permission.
-const noteGroupSeen = createGroupsSeen(join(STATE_DIR, 'groups-seen.json'), line => safeStderr(line + '\n'))
+const noteGroupSeen = createGroupsSeen(join(STATE_DIR, 'groups-seen.json'), line => safeStderr(line + '\n'), {
+  privacyOff: () => bot.botInfo.can_read_all_group_messages,
+  status: async chat => (await bot.api.getChatMember(chat, bot.botInfo.id)).status,
+})
 bot.use(async (ctx, next) => {
   noteGroupSeen(ctx.update)
   await next()
@@ -2212,9 +2216,9 @@ bot.on('message:poll', async ctx => {
   await handleInbound(ctx, `(poll: ${p.question} — ${options})`, undefined, undefined, 'poll')
 })
 
-// r1 f3 (owner tg 49424: every team message stored): a content kind with no handler above — dice, game,
-// story, paid media, giveaway, checklist, a bare animation — in a TEAM group → one archive line, never a
-// wake. Registered after every message:* handler (grammY runs the first matching one only, so nothing is
+// r1 f3 (owner tg 49424: every team message stored; tg 65768: every group's): a content kind with no handler above —
+// dice, game, story, paid media, giveaway, checklist, a bare animation — in a CONFIGURED group → one archive line,
+// never a wake. Registered after every message:* handler (grammY runs the first matching one only, so nothing is
 // archived twice; an animation also carries `document` and is archived by that handler). Payment and
 // service messages (joins, pins, topic events) are not member content and stay unarchived.
 // A private chat (spec 2026-12-20-tg-rich-message §2 B/C): the same kinds go through the gate like a text, as a
@@ -2237,7 +2241,7 @@ bot.on('message', async ctx => {
     }
     return noteDropped(ctx, 'topic-service')
   }
-  if (!isTeamGroup(loadAccess().groups[String(chat.id)])) return noteDropped(ctx, 'no-handler')
+  if (loadAccess().groups[String(chat.id)] == null) return noteDropped(ctx, 'no-handler')
   const m = ctx.message as unknown as Record<string, unknown>
   const kind = OTHER_CONTENT_KINDS.find(k => m[k] != null)
   if (!kind) return noteDropped(ctx, 'no-handler')
@@ -2590,9 +2594,9 @@ async function handleInbound(
   // an archive error is one stderr line, delivery below carries on unchanged.
   let archivedLine = false
   if (ARCHIVE_ROOT && allowed) {
-    // His own voice / photo: delivery keeps it only when DELIVERED; otherwise it is archive-only (rr3-1).
-    const ownMedia = attachment != null && isOwnDeliveredMedia(attachment.kind, String(ctx.from!.id), voiceOwnerId())
-    const ownArchiveOnly = ownMedia && result.action !== 'deliver'
+    // His own voice / photo in his DM: delivery keeps it (D-197); everywhere else the store does.
+    const ownMedia = attachment != null &&
+      isOwnDeliveredMedia(attachment.kind, String(ctx.from!.id), voiceOwnerId(), String(ctx.chat!.id))
     try {
       const msg = ctx.message
       const threadId = msg?.message_thread_id
@@ -2609,7 +2613,6 @@ async function handleInbound(
         ...messageContextMeta(msg),
         ...senderDisplayMeta(ctx.from),
         ...viaBotMeta(msg?.via_bot),
-        ...(ownArchiveOnly ? { archive_only: true as const } : {}), // catch-up's retry signal, same append
       })
       archivedLine = true
     } catch (err) {
@@ -2618,13 +2621,12 @@ async function handleInbound(
     }
     // D-883: the file goes into the chat store on arrival (never blocks delivery), independent of the
     // append above (r1 f4: an append failure must not drop the bytes too). His own voice / photo are skipped
-    // only when DELIVERED — delivery keeps them (inbox + owner-log-media, D-197). Archive-only (his non-@
-    // voice in a team group, any group drop / buffer) → kept here (team spec §2.4). keep() never throws.
+    // only in his DM — delivery keeps them there (inbox + owner-log-media, D-197). keep() never throws.
     const keepMsgId = ctx.message?.message_id
     if (
       attachment?.file_id &&
       keepMsgId != null &&
-      !(ownMedia && !ownArchiveOnly)
+      !ownMedia
     ) {
       void keeper.keep(ARCHIVE_ROOT, String(ctx.chat!.id), keepMsgId, attachment.file_id, attachment.size)
     }
@@ -3190,6 +3192,9 @@ void runStartupLoop({
         keeper,
         log: safeStderr,
       })
+      setInterval(() => {
+        void retryMissing({ archiveRoot: ARCHIVE_ROOT, businessRoot: BUSINESS_ROOT, ownerId: voiceOwnerId(), keeper, log: safeStderr })
+      }, FILE_RETRY_MS).unref()
     }
   },
   isShuttingDown: () => shuttingDown,

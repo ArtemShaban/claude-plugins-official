@@ -22,6 +22,7 @@ import {
   storeErrorLine,
   type Download,
   type OutLine,
+  retryMissing,
 } from './chat-store'
 import { appendArchive, archiveChatDir, outFilePath } from './tg-archive'
 import { createSecretary, loadSecretaryState, saveSecretaryState, secretaryRoot, type SecretaryApi } from './secretary'
@@ -338,12 +339,14 @@ describe('D-883 criterion 2 — keepFile (OB-01)', () => {
     expect(unlisted).toBeUndefined()
   })
 
-  test('his own voice / photo in a bot chat is delivery\'s (not kept); anyone else\'s, and his documents, are', () => {
-    expect(isOwnDeliveredMedia('voice', OWNER, OWNER)).toBe(true)
-    expect(isOwnDeliveredMedia('photo', OWNER, OWNER)).toBe(true)
-    expect(isOwnDeliveredMedia('document', OWNER, OWNER)).toBe(false)
-    expect(isOwnDeliveredMedia('voice', MAXIM, OWNER)).toBe(false)
-    expect(isOwnDeliveredMedia('voice', OWNER, undefined)).toBe(false)
+  test('his own voice / photo in his DM is delivery\'s (not kept); in a group, anyone else\'s, and his documents, are', () => {
+    expect(isOwnDeliveredMedia('voice', OWNER, OWNER, OWNER)).toBe(true)
+    expect(isOwnDeliveredMedia('photo', OWNER, OWNER, OWNER)).toBe(true)
+    expect(isOwnDeliveredMedia('voice', OWNER, OWNER, GROUP)).toBe(false)
+    expect(isOwnDeliveredMedia('photo', OWNER, OWNER, GROUP)).toBe(false)
+    expect(isOwnDeliveredMedia('document', OWNER, OWNER, OWNER)).toBe(false)
+    expect(isOwnDeliveredMedia('voice', MAXIM, OWNER, MAXIM)).toBe(false)
+    expect(isOwnDeliveredMedia('voice', OWNER, undefined, OWNER)).toBe(false)
   })
 
   test('storeErrorLine: closed class only', () => {
@@ -483,12 +486,12 @@ describe('archive-store-fixes AC-5 — files/<msg_id>.missing', () => {
     expect(keptFilePath(archive, MAXIM, 46)).toBe(join(filesDir(), '46.oga'))
   })
 
-  test('r1 f4: his archive-only team voice whose live keep failed (`.missing`) is retried by catchUp; his delivered one stays skipped', async () => {
+  test('r1 f4: his archive-only team voice whose live keep failed (`.missing`) is retried by catchUp; the one in his DM stays skipped', async () => {
     const gdir = () => join(archiveChatDir(archive, GROUP), 'files')
-    const row = (msg_id: number, file_id: string, archiveOnly = false) =>
-      appendArchive(archive, { ts: '2026-10-27T08:00:00.000Z', chat_id: GROUP, msg_id, sender_id: OWNER, senderName: 'owner', kind: 'voice', text: '(voice message)', file_id, thread_id: 7, ...(archiveOnly ? { archive_only: true as const } : {}) })
+    const row = (msg_id: number, file_id: string, archiveOnly = false, chat_id: string = GROUP) =>
+      appendArchive(archive, { ts: '2026-10-27T08:00:00.000Z', chat_id, msg_id, sender_id: OWNER, senderName: 'owner', kind: 'voice', text: '(voice message)', file_id, thread_id: 7, ...(archiveOnly ? { archive_only: true as const } : {}) })
     row(47, 'F47', true) // archive-only (no @): the live keeper ran and failed
-    row(48, 'F48') // delivered: the live keeper never ran (no receipt)
+    row(48, 'F48', false, OWNER) // his DM: delivery keeps it
     const live = createKeeper({ download: fakeDownload({ result: undefined }).download, log: l => logs.push(l) })
     expect(await live.keep(archive, GROUP, 47, 'F47')).toBeUndefined()
     expect(existsSync(join(gdir(), '47.missing'))).toBe(true)
@@ -501,12 +504,12 @@ describe('archive-store-fixes AC-5 — files/<msg_id>.missing', () => {
     expect(readdirSync(gdir()).sort()).toEqual(['47.oga'])
   })
 
-  test('rr2-2: the process dies while his archive-only voice is downloading → a fresh catchUp retries it once; his delivered one stays skipped', async () => {
+  test('rr2-2: the process dies while his archive-only voice is downloading → a fresh catchUp retries it once; the one in his DM stays skipped', async () => {
     const gdir = () => join(archiveChatDir(archive, GROUP), 'files')
-    const row = (msg_id: number, file_id: string, archiveOnly = false) =>
-      appendArchive(archive, { ts: '2026-10-27T08:00:00.000Z', chat_id: GROUP, msg_id, sender_id: OWNER, senderName: 'owner', kind: 'voice', text: '(voice message)', file_id, thread_id: 7, ...(archiveOnly ? { archive_only: true as const } : {}) })
+    const row = (msg_id: number, file_id: string, archiveOnly = false, chat_id: string = GROUP) =>
+      appendArchive(archive, { ts: '2026-10-27T08:00:00.000Z', chat_id, msg_id, sender_id: OWNER, senderName: 'owner', kind: 'voice', text: '(voice message)', file_id, thread_id: 7, ...(archiveOnly ? { archive_only: true as const } : {}) })
     row(49, 'F49', true) // archive-only (no @): the live keeper started, then the process ended mid-download
-    row(50, 'F50') // delivered: the live keeper never ran
+    row(50, 'F50', false, OWNER) // his DM: delivery keeps it
     const hung: string[] = []
     const live = createKeeper({ download: (id: string) => { hung.push(id); return new Promise(() => {}) }, log: l => logs.push(l) })
     void live.keep(archive, GROUP, 49, 'F49') // never settles = termination before completion
@@ -521,12 +524,12 @@ describe('archive-store-fixes AC-5 — files/<msg_id>.missing', () => {
     expect(readdirSync(gdir()).sort()).toEqual(['49.oga'])
   })
 
-  test('rr3-1: the store is unwritable when his archive-only voice arrives (no receipt, no bytes) → after it recovers a fresh catchUp downloads it once; his delivered one stays skipped', async () => {
+  test('rr3-1: the store is unwritable when his archive-only voice arrives (no receipt, no bytes) → after it recovers a fresh catchUp downloads it once; the one in his DM stays skipped', async () => {
     const gdir = () => join(archiveChatDir(archive, GROUP), 'files')
-    const row = (msg_id: number, file_id: string, archiveOnly = false) =>
-      appendArchive(archive, { ts: '2026-10-27T08:00:00.000Z', chat_id: GROUP, msg_id, sender_id: OWNER, senderName: 'owner', kind: 'voice', text: '(voice message)', file_id, thread_id: 7, ...(archiveOnly ? { archive_only: true as const } : {}) })
+    const row = (msg_id: number, file_id: string, archiveOnly = false, chat_id: string = GROUP) =>
+      appendArchive(archive, { ts: '2026-10-27T08:00:00.000Z', chat_id, msg_id, sender_id: OWNER, senderName: 'owner', kind: 'voice', text: '(voice message)', file_id, thread_id: 7, ...(archiveOnly ? { archive_only: true as const } : {}) })
     row(52, 'F52', true) // archive-only (no @): the row is the production disposition
-    row(53, 'F53') // delivered: no field, the live keeper never ran
+    row(53, 'F53', false, OWNER) // his DM: delivery keeps it
     writeFileSync(gdir(), 'not a dir') // `files` unusable: every receipt and byte write fails
     const live = createKeeper({ download: fakeDownload().download, log: l => logs.push(l) })
     expect(await live.keep(archive, GROUP, 52, 'F52')).toBeUndefined()
@@ -698,7 +701,7 @@ describe('rr4-1 — a successful download into an unsafe store: exactly one clos
 
 describe('archive-store-fixes r2 n2 — only a regular file is kept bytes', () => {
   const filesDir = () => join(archiveChatDir(archive, MAXIM), 'files')
-  const RECEIPT = '{"ts":"2026-10-27T08:00:00.000Z","error_class":"too_big"}\n'
+  const RECEIPT = '{"ts":"2026-10-27T08:00:00.000Z","error_class":"no_file_path"}\n'
   const kinds: [string, (p: string, outsideFile: string) => void][] = [
     ['a symlink to an outside file', (p, o) => symlinkSync(o, p)],
     ['a FIFO', p => execFileSync('mkfifo', [p])],
@@ -766,5 +769,121 @@ describe('archive-store-fixes r2 n2 — only a regular file is kept bytes', () =
     expect(await k.keep(archive, MAXIM, 89, 'F89')).toBe(join(filesDir(), '89.oga'))
     expect(d.calls).toEqual([])
     expect(existsSync(join(filesDir(), '89.missing'))).toBe(false)
+  })
+})
+
+// ── group archive complete (spec sam-data dev/analysis/2026-12-28-group-archive-complete-spec.md P3; AC 10, 11) ──
+describe('group files: the start-up pass and the hourly retry', () => {
+  const NOW = new Date('2026-10-29T06:00:00Z')
+  const files = (chat = GROUP) => join(archiveChatDir(archive, chat), 'files')
+  const row = (msg_id: number, extra: Record<string, unknown> = {}, ts = '2026-10-29T05:00:00.000Z') =>
+    appendArchive(archive, { ts, chat_id: GROUP, msg_id, sender_id: OWNER, senderName: 'o', kind: 'photo', text: '(photo)', file_id: `F${msg_id}`, ...extra })
+  const receipt = (msg_id: number, cls: string) => {
+    mkdirSync(files(), { recursive: true, mode: 0o700 })
+    writeFileSync(join(files(), `${msg_id}.missing`), JSON.stringify({ ts: '2026-10-29T05:00:00.000Z', error_class: cls }) + '\n')
+  }
+  const deps = (d: ReturnType<typeof fakeDownload>) => ({ archiveRoot: archive, ownerId: OWNER, drafts: () => ({}), log: (l: string) => logs.push(l),
+    now: () => NOW, keeper: createKeeper({ download: d.download, log: l => logs.push(l) }) })
+
+  test('start-up pass: an old row of his own group photo gets its file; an out line with a no_file_path receipt too; too_big is not asked', async () => {
+    row(1, {}, '2026-10-01T05:00:00.000Z')
+    appendOut(archive, { ts: '2026-10-28T05:00:00.000Z', chat_id: GROUP, msg_id: 2, direction: 'out', via: 'bot', kind: 'document', text: 'd', file_id: 'F2' })
+    receipt(2, 'no_file_path')
+    row(3, {}, '2026-10-28T06:00:00.000Z')
+    receipt(3, 'too_big')
+    const d = fakeDownload()
+    const r = await catchUp(deps(d))
+    expect([...d.calls].sort()).toEqual(['F1', 'F2'])
+    expect(r.kept).toBe(2)
+    expect(readdirSync(files()).sort()).toEqual(['1.oga', '2.oga', '3.missing'])
+  })
+
+  test('hourly: a failed file of the last 24 h is tried again and its receipt goes; older ones and too_big are left', async () => {
+    row(4)
+    receipt(4, 'getfile_http_502')
+    row(5, {}, '2026-10-28T05:00:00.000Z') // 25 h old: the start-up pass's
+    receipt(5, 'no_file_path')
+    row(6)
+    receipt(6, 'too_big')
+    row(7) // no receipt: not this pass's
+    const d = fakeDownload()
+    const r = await retryMissing(deps(d))
+    expect(d.calls).toEqual(['F4'])
+    expect(r).toEqual({ kept: 1, failed: 0 })
+    expect(readdirSync(files()).sort()).toEqual(['4.oga', '5.missing', '6.missing'])
+    expect(logs.join('')).toContain('hourly file retry: kept 1, not kept 0')
+  })
+
+  test('hourly: with no receipt to retry no month file is read and nothing is logged', async () => {
+    row(8)
+    receipt(9, 'too_big')
+    const month = join(archiveChatDir(archive, GROUP), '2026-10.jsonl')
+    chmodSync(month, 0o000) // reading it would throw, and the pass logs what it throws
+    try {
+      const d = fakeDownload()
+      expect(await retryMissing(deps(d))).toEqual({ kept: 0, failed: 0 })
+      expect(d.calls).toEqual([])
+      expect(logs).toEqual([])
+    } finally {
+      chmodSync(month, 0o600)
+    }
+  })
+})
+
+// ── group archive complete (spec sam-data dev/analysis/2026-12-28-group-archive-complete-spec.md P3; AC 10, 11) ──
+describe('group files: the start-up pass and the hourly retry', () => {
+  const NOW = new Date('2026-10-29T06:00:00Z')
+  const files = () => join(archiveChatDir(archive, GROUP), 'files')
+  const row = (msg_id: number, ts = '2026-10-29T05:00:00.000Z') =>
+    appendArchive(archive, { ts, chat_id: GROUP, msg_id, sender_id: OWNER, senderName: 'o', kind: 'photo', text: '(photo)', file_id: `F${msg_id}` })
+  const receipt = (msg_id: number, cls: string) => {
+    mkdirSync(files(), { recursive: true, mode: 0o700 })
+    writeFileSync(join(files(), `${msg_id}.missing`), JSON.stringify({ ts: '2026-10-29T05:00:00.000Z', error_class: cls }) + '\n')
+  }
+  const deps = (d: ReturnType<typeof fakeDownload>) => ({ archiveRoot: archive, ownerId: OWNER, drafts: () => ({}), log: (l: string) => logs.push(l),
+    now: () => NOW, keeper: createKeeper({ download: d.download, log: l => logs.push(l) }) })
+
+  test('start-up pass: an old row of his own group photo gets its file; an out line with a no_file_path receipt too; too_big is not asked', async () => {
+    row(1, '2026-10-01T05:00:00.000Z')
+    appendOut(archive, { ts: '2026-10-28T05:00:00.000Z', chat_id: GROUP, msg_id: 2, direction: 'out', via: 'bot', kind: 'document', text: 'd', file_id: 'F2' })
+    receipt(2, 'no_file_path')
+    row(3, '2026-10-28T06:00:00.000Z')
+    receipt(3, 'too_big')
+    const d = fakeDownload()
+    const r = await catchUp(deps(d))
+    expect([...d.calls].sort()).toEqual(['F1', 'F2'])
+    expect(r.kept).toBe(2)
+    expect(readdirSync(files()).sort()).toEqual(['1.oga', '2.oga', '3.missing'])
+  })
+
+  test('hourly: a failed file of the last 24 h is tried again and its receipt goes; older ones and too_big are left', async () => {
+    row(4)
+    receipt(4, 'getfile_http_502')
+    row(5, '2026-10-28T05:00:00.000Z') // 25 h old: the start-up pass's
+    receipt(5, 'no_file_path')
+    row(6)
+    receipt(6, 'too_big')
+    row(7) // no receipt: not this pass's
+    const d = fakeDownload()
+    const r = await retryMissing(deps(d))
+    expect(d.calls).toEqual(['F4'])
+    expect(r).toEqual({ kept: 1, failed: 0 })
+    expect(readdirSync(files()).sort()).toEqual(['4.oga', '5.missing', '6.missing'])
+    expect(logs.join('')).toContain('hourly file retry: kept 1, not kept 0')
+  })
+
+  test('hourly: with no receipt to retry no month file is read and nothing is logged', async () => {
+    row(8)
+    receipt(9, 'too_big')
+    const month = join(archiveChatDir(archive, GROUP), '2026-10.jsonl')
+    chmodSync(month, 0o000) // reading it would throw, and the pass logs what it throws
+    try {
+      const d = fakeDownload()
+      expect(await retryMissing(deps(d))).toEqual({ kept: 0, failed: 0 })
+      expect(d.calls).toEqual([])
+      expect(logs).toEqual([])
+    } finally {
+      chmodSync(month, 0o600)
+    }
   })
 })
