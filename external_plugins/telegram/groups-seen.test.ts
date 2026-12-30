@@ -2,7 +2,7 @@ import { describe, expect, test } from 'bun:test'
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'fs'
 import { tmpdir } from 'os'
 import { join } from 'path'
-import { createGroupsSeen, noteSeen, type SeenChats, type SeenUpdate } from './groups-seen'
+import { createGroupsSeen, NAME_RETRY_MS, noteSeen, type BotRights, type SeenChats, type SeenUpdate } from './groups-seen'
 
 const T0 = new Date('2026-12-25T09:00:00.000Z')
 const later = (min: number) => new Date(T0.getTime() + min * 60_000)
@@ -186,5 +186,127 @@ describe('groups-seen sees_all (spec 2026-12-28 P1)', () => {
       expect('sees_all' in r.entry).toBe(false)
       expect(r.logs.join()).not.toContain('Работа')
     }
+  })
+})
+
+describe('groups-seen names (D-1565)', () => {
+  const refusal = (code: number) => Object.assign(new Error('chat not found'), { name: 'GrammyError', error_code: code })
+  const tick = () => new Promise(r => setTimeout(r, 10))
+  function install(answer: (id: string) => Promise<unknown>, listed: string[] = []) {
+    const dir = mkdtempSync(join(tmpdir(), 'groups-seen-names-'))
+    const file = join(dir, 'groups-seen.json')
+    const asked: string[] = []
+    const logs: string[] = []
+    let at = T0.getTime()
+    const bot: BotRights = {
+      privacyOff: () => false,
+      status: async () => 'member',
+      chat: id => { asked.push(id); return answer(id) },
+      listed: id => listed.includes(id),
+    }
+    const seen = createGroupsSeen(file, l => logs.push(l), bot, () => at)
+    const groups = (): SeenChats => { try { return JSON.parse(readFileSync(file, 'utf8')).groups } catch { return {} } }
+    return { seen, asked, logs, groups, wait: (ms: number) => { at += ms }, clean: () => rmSync(dir, { recursive: true, force: true }) }
+  }
+
+  test('a listed group nobody writes in is named by one getChat: name and topics, nothing else', async () => {
+    const it = install(async () => ({ title: 'Работа', is_forum: true }))
+    for (let i = 0; i < 3; i++) { it.seen.nameGroups(['-1']); await tick() }
+    expect(it.asked).toEqual(['-1'])
+    expect(it.groups()).toEqual({ '-1': { title: 'Работа', forum: true, seen_at: T0.toISOString() } })
+    it.clean()
+  })
+
+  test('a group with a name is never asked; one that joins the list later is', async () => {
+    const it = install(async () => ({ title: 'Дом' }))
+    it.seen(msg(-1))
+    it.seen.nameGroups(['-1'])
+    await tick()
+    expect(it.asked).toEqual([])
+    it.seen.nameGroups(['-1', '-2'])
+    await tick()
+    expect(it.asked).toEqual(['-2'])
+    expect(it.groups()['-2']).toMatchObject({ title: 'Дом', forum: false })
+    it.clean()
+  })
+
+  test('an answer that names no chat changes nothing and logs nothing', async () => {
+    for (const answer of [true, null, {}, { title: '' }, { title: 5 }]) {
+      const it = install(async () => answer)
+      it.seen.nameGroups(['-1'])
+      await tick()
+      expect([it.asked.length, it.groups(), it.logs]).toEqual([1, {}, []])
+      it.clean()
+    }
+  })
+
+  test('refused (400, 403) → one try, no entry, one line without a throw', async () => {
+    for (const code of [400, 403]) {
+      const it = install(async () => { throw refusal(code) })
+      it.seen.nameGroups(['-1'])
+      await tick()
+      it.wait(NAME_RETRY_MS * 5)
+      it.seen.nameGroups(['-1'])
+      await tick()
+      expect(it.asked).toEqual(['-1'])
+      expect(it.groups()).toEqual({})
+      expect(it.logs.length).toBe(1)
+      it.clean()
+    }
+  })
+
+  test('no answer (network, 429, 502) → asked again after a minute, not sooner; one line in all', async () => {
+    for (const err of [Object.assign(new Error('reset'), { name: 'HttpError' }), refusal(429), refusal(502)]) {
+      let fail = true
+      const it = install(async () => { if (fail) throw err; return { title: 'Работа' } })
+      it.seen.nameGroups(['-1'])
+      await tick()
+      it.wait(NAME_RETRY_MS - 1)
+      it.seen.nameGroups(['-1'])
+      expect(it.asked.length).toBe(1)
+      it.wait(1)
+      it.seen.nameGroups(['-1'])
+      await tick()
+      it.wait(NAME_RETRY_MS)
+      fail = false
+      it.seen.nameGroups(['-1'])
+      await tick()
+      expect(it.asked.length).toBe(3)
+      expect(it.groups()['-1'].title).toBe('Работа')
+      expect(it.logs.length).toBe(1)
+      it.clean()
+    }
+  })
+
+  test('a name that came with a message during the question wins', async () => {
+    let answer!: (v: { title: string }) => void
+    const it = install(() => new Promise(r => { answer = r }))
+    it.seen.nameGroups(['-1'])
+    it.seen(msg(-1, { title: 'Новое' }))
+    answer({ title: 'Старое' })
+    await tick()
+    expect(it.groups()['-1'].title).toBe('Новое')
+    it.clean()
+  })
+
+  test('taken out of a listed group → name and topics stay, the other facts go; of an unlisted one → the entry goes', () => {
+    const it = install(async () => ({}), ['-1'])
+    for (const id of [-1, -2]) {
+      it.seen(member(id, 5, 'left', 'administrator', { is_forum: true }))
+      it.seen(member(id, 5, 'administrator', 'kicked', { is_forum: true }))
+    }
+    expect(Object.keys(it.groups())).toEqual(['-1'])
+    expect(it.groups()['-1']).toEqual({ title: 'Работа', forum: true, seen_at: expect.any(String) })
+    expect(it.logs.join()).not.toContain('Работа')
+    it.clean()
+  })
+
+  test('no name in any log line', async () => {
+    const it = install(async () => { throw refusal(403) })
+    it.seen(msg(-1))
+    it.seen.nameGroups(['-2'])
+    await tick()
+    expect(it.logs.join()).not.toContain('Работа')
+    it.clean()
   })
 })

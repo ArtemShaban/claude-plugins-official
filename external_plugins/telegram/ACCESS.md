@@ -164,6 +164,12 @@ everyone-may-wake.
 - **`groups-seen.json`** in the state folder lists the groups the bot is in (50
   at most: title, topics or not, who added the bot and when, bot admin or not).
   It is data for a screen, never a permission.
+- **Names:** a group of the access list that has no name there is asked about
+  with `getChat` within seconds, without any message from it; only the name and
+  «has topics» are written. A refusal (400, 403) is not asked again until the next
+  start and the group keeps its number; no answer → again after a minute. The bot
+  taken out of a group that is still on the list: name and topics stay, the rest
+  goes.
 - **Setup:** the bot must be a group admin (Step zero above), or its privacy
   mode hides the members' messages.
 

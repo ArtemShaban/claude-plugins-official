@@ -122,7 +122,7 @@ require('node-fetch').default = fake
     await until('the list checked', () => state().groups[MARK]?.length === left + 1)
   }
   return {
-    calls, until, checked, list, state, data, put, file, lockDir,
+    calls, until, checked, list, state, data, put, file, lockDir, stateDir,
     sent: () => calls().filter(c => c.method.startsWith('send')).map(c => [String(c.chat_id), c.text]),
     count: (method: string) => calls().filter(c => c.method === method).length,
     stderr: () => (existsSync(errors) ? readFileSync(errors, 'utf8') : ''),
@@ -164,6 +164,21 @@ for (const locked of [false, true]) describe(locked ? "the host's list" : 'the n
       }
     }, 150000)
 
+  each('a listed group nobody writes in is named by one getChat, one connected later too (groups-seen.ts)', async it => {
+    const seen = (): Record<string, { title: string }> => { try { return JSON.parse(readFileSync(join(it.stateDir, 'groups-seen.json'), 'utf8')).groups } catch { return {} } }
+    const asked = (chat: string) => it.calls().filter(c => c.method === 'getChat' && String(c.chat_id) === chat).length
+    it.api({ titles: { [TEAM]: 'Открытая' } })
+    it.list({ [TEAM]: team() })
+    await it.start()
+    await it.until('the name', () => seen()[TEAM]?.title === 'Открытая')
+    it.api({ titleCode: 403 })
+    it.list({ [TEAM]: team(), [PLAIN]: plain([OWNER]) })
+    await it.until('the new group asked', () => asked(PLAIN) === 1)
+    await it.quiet(1000)
+    expect([asked(TEAM), asked(PLAIN), seen()[PLAIN]]).toEqual([1, 1, undefined])
+    expect(it.stderr()).toContain(`does not tell how group ${PLAIN} is called`)
+  })
+
   each('one line per new right, in both kinds of group; the same right in the other shape, a co-owner, a withdrawal are silent', async it => {
     if (locked) writeFileSync(join(it.lockDir, 'co-owners'), CO_OWNER + '\n')
     const co = locked ? [CO_OWNER] : []
@@ -204,6 +219,7 @@ for (const locked of [false, true]) describe(locked ? "the host's list" : 'the n
     each(`config.json names another allowed person ${when} → nobody gets the line; ${end} → one line`, async it => {
       it.list({ [TEAM]: team() })
       await it.start()
+      const asked = it.count('getChat')
       const other = () => it.list({ [TEAM]: team([ANNA]) }, OWNER, { config: NEXT_OWNER })
       if (when.startsWith('before')) other()
       else {
@@ -212,7 +228,8 @@ for (const locked of [false, true]) describe(locked ? "the host's list" : 'the n
         await it.until('the name asked', () => it.count('getChatMember') > 0)
         other()
       }
-      await it.until('two more tries', () => it.count('getChat') >= 3)
+      // Counted from here: the groups' names are asked at the start too (groups-seen.ts).
+      await it.until('two more tries', () => it.count('getChat') >= asked + 3)
       await it.quiet(1500) // the third try is over
       expect(it.sent()).toEqual([])
       expect(it.state().waiting).toEqual([{ chat: TEAM, people: [ANNA] }])
@@ -249,8 +266,9 @@ for (const locked of [false, true]) describe(locked ? "the host's list" : 'the n
         else { await it.until('tries', () => it.count('getChat') >= tries); await it.quiet(RETRY) }
         expect(it.sent()).toEqual([])
       }
+      const asked = it.count('getChat') // the groups' names are asked at the start too (groups-seen.ts)
       it.list({ [TEAM]: team('all') }, owner, { allow })
-      await held(2)
+      await held(asked + 2)
       await it.stop()
       await it.start('polls')
       await held(it.count('getChat') + 2)
@@ -311,9 +329,10 @@ for (const locked of [false, true]) describe(locked ? "the host's list" : 'the n
     each(`no answer about the title (${what}) → the line waits, over a restart too; an answer → one line`, async it => {
       it.list({ [TEAM]: team() })
       await it.start()
+      const asked = it.count('getChat') // the groups' names are asked at the start too (groups-seen.ts)
       it.api(fault)
       it.list({ [TEAM]: team('all') })
-      await it.until('two tries', () => it.count('getChat') >= 2)
+      await it.until('two tries', () => it.count('getChat') >= asked + 2)
       await it.stop()
       await it.start()
       const before = it.count('getChat')
