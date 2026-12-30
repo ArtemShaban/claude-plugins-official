@@ -190,6 +190,42 @@ describe('a picture that moves', () => {
     await w.press('tg')
     expect(w.last().text).toBe(want(STAND_IN, 'S1b', 'en'))
   })
+  /** The place with its clip, then «live here or on a trip» (owner tg 66402). */
+  const withPlace = (): TalkData => {
+    const d = pictures('mp4')
+    d.screens.S4.picture = d.screens.S1.picture
+    d.screens.S4b = {
+      when: { screen: 'S4', not: 'skip' }, messages: [t('**Live here?**')], typed: 'words', rows: [['live', 'trip']],
+      buttons: { live: { label: t('I live here') }, trip: { label: t('On a trip') } },
+    }
+    delete d.screens.end.when // it names screens that are not here
+    d.order = ['S1', 'S1b', 'S2-data', 'S4', 'S4b', 'end']
+    d.screens = Object.fromEntries(d.order.map(id => [id, d.screens[id]]))
+    return d
+  }
+  test('over a question with its buttons under the field: one message; refused → the same words and buttons', async () => {
+    const w = await at(withPlace(), 'S4')
+    const q = w.last()
+    expect(q).toMatchObject({ picture: 'p.mp4', field: true, text: want(withPlace(), 'S4', 'en') })
+    expect(q.rows!.flat().some(b => b.location)).toBe(true)
+    const r = await at(withPlace(), 'S2-data')
+    r.tg.failPhotos = [refusal(400, 'Bad Request: wrong file type')]
+    await r.press('next')
+    expect(r.last()).toMatchObject({ field: true, text: q.text, rows: q.rows })
+    expect(r.last().picture).toBeUndefined()
+  })
+  test.each([['live', 'S4b: live «I live here»'], ['trip', 'S4b: trip «On a trip»'], ['say:here till Friday', 'S4b: his own words «here till Friday»']])('the place, then «%s» → both in the hand-over, nothing more is asked', async (answer, line) => {
+    const w = await at(withPlace(), 'S4b', {}, { S4: ['say:Canggu'] })
+    await answerUntil(w, { S4b: [answer] }, 'done')
+    expect(w.events.length).toBe(1)
+    expect(w.events[0].content).toContain('S4: his own words «Canggu»')
+    expect(w.events[0].content).toContain(line)
+  })
+  test('the place skipped → no question about the trip', async () => {
+    const w = await at(withPlace(), 'S4')
+    await w.say((withPlace().screens.S4.buttons!.skip.label as { en: string }).en)
+    expect([w.state().step, w.events[0].content.includes('S4b: not asked')]).toEqual(['done', true])
+  })
 })
 
 describe('which script (A2)', () => {
