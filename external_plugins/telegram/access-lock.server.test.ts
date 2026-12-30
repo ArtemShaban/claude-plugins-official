@@ -315,7 +315,9 @@ describe('server.ts in locked mode: the client\'s own groups (D-1565)', () => {
       expect(await batch([EVERY, ANNA, 'anyone here'], [PEOPLE, ANNA, '@test_bot do it'], [NEW, OWNER, 'new group'])).toEqual(['anyone here', '@test_bot do it'])
 
       file(JSON.stringify({ groups: { [NEW]: mine, [EVERY]: mine } }))
-      expect(await batch([NEW, OWNER, 'connected'], [EVERY, ANNA, 'still anyone?'], [EVERY, OWNER, 'only me'])).toEqual(['connected', 'only me'])
+      expect(await batch([NEW, OWNER, 'connected'], [EVERY, ANNA, 'still anyone?'], [EVERY, OWNER, 'only me']))
+        // Anna gives no task there any more; «every message» only reads hers, by ids (2026-12-30-groups-topics-spec.md R2).
+        .toEqual(['connected', expect.stringContaining(`a new message in group ${EVERY}, msg `), 'only me'])
 
       file(JSON.stringify({ groups: { [NEW]: mine, [EVERY]: mine, [PEOPLE]: null } }))
       expect(await batch([PEOPLE, ANNA, '@test_bot again'], [NEW, OWNER, 'here'])).toEqual(['here'])
