@@ -2,11 +2,12 @@
 // AC-1, AC-6, AC-7; AC-10 from dev/analysis/2026-10-16-row25-tg-access-lock-container-spec.md). Fixtures only, in mkdtemp dirs; nothing under ~/.claude/channels/telegram.
 
 import { describe, test, expect } from 'bun:test'
-import { mkdtempSync, mkdirSync, writeFileSync, readdirSync, statSync, rmSync } from 'fs'
+import { mkdtempSync, mkdirSync, readFileSync, writeFileSync, readdirSync, statSync, rmSync } from 'fs'
 import { join } from 'path'
 import { tmpdir } from 'os'
 import {
   chooseAccess,
+  clientGroupsFile,
   denyAll,
   detectLockMode,
   LOCK_DIR,
@@ -283,5 +284,63 @@ describe('AC-10: the secretary owner is the lock ownerChatId, never the config i
   })
   test('off mode → the config id, as today', () => {
     expect(lockOwnerId({ locked: false }, null, CONFIG_ID)).toBe(CONFIG_ID)
+  })
+})
+
+// ── The client's own groups (D-1565): table L of the spec sam-data dev/analysis/2026-12-30-groups-inside-architect.md ──
+const TABLE = JSON.parse(readFileSync(join(import.meta.dir, 'client-groups.cases.json'), 'utf8')) as {
+  entries: Record<string, Record<string, unknown>>
+  lists: { rows: { id: string; note: string; mac: Record<string, string> | null; file: string | null; broken: boolean; in_force: Record<string, string> | null }[] }
+}
+const entries = (m: Record<string, string>) => Object.fromEntries(Object.entries(m).map(([gid, name]) => [gid, TABLE.entries[name]]))
+const GONE = (): never => { throw Object.assign(new Error('no such file'), { code: 'ENOENT' }) }
+
+describe('the client\'s own groups over the lock (D-1565)', () => {
+  const MAC = { dmPolicy: 'allowlist', allowFrom: [OWNER], ownerChatId: OWNER, mentionPatterns: ['sam'] }
+
+  for (const row of TABLE.lists.rows) {
+    test(`${row.id} ${row.note}`, () => {
+      const logs: string[] = []
+      const lock = row.mac === null ? '{' : JSON.stringify({ ...MAC, groups: entries(row.mac) })
+      const read = lockedAccessReader('LOCK', l => logs.push(l), p => (p === 'LOCK' ? lock : row.file ?? GONE()), 'CLIENT')
+      const r = read()
+      if (row.in_force === null) {
+        expect(r.ok).toBe(false)
+        expect(r.access).toEqual(denyAll())
+        return
+      }
+      if (!r.ok) throw new Error(r.reason)
+      expect(r.access.groups).toEqual(entries(row.in_force))
+      expect([r.access.dmPolicy, r.access.allowFrom, r.ownerChatId, r.access.mentionPatterns, r.access.pending]).toEqual(['allowlist', [OWNER], OWNER, ['sam'], {}])
+      expect(r.groupsBroken ?? false).toBe(row.broken)
+      expect(logs.length).toBe(row.broken ? 1 : 0)
+    })
+  }
+
+  test('the file is read at every call; one line per new reason; an unreadable file is broken', () => {
+    const logs: string[] = []
+    let file: () => string = GONE
+    const lock = JSON.stringify({ ...MAC, groups: { [G]: TABLE.entries.old_everyone } })
+    const read = lockedAccessReader('LOCK', l => logs.push(l), p => (p === 'LOCK' ? lock : file()), 'CLIENT')
+    const now = () => Object.keys(read().access.groups)
+    expect(now()).toEqual([G])
+    file = () => JSON.stringify({ groups: { [G]: null } })
+    expect(now()).toEqual([])
+    file = () => '{'
+    expect([now(), now()]).toEqual([[], []])
+    expect(logs.length).toBe(1)
+    file = () => { throw Object.assign(new Error('denied'), { code: 'EACCES' }) }
+    now()
+    expect(logs.length).toBe(2)
+    expect(logs[1]).toContain('unreadable (EACCES)')
+    file = GONE
+    expect(now()).toEqual([G])
+    file = () => '{'
+    now()
+    expect(logs.length).toBe(3)
+  })
+
+  test('the file is the install\'s sam-data, from HOME', () => {
+    expect(clientGroupsFile('/home/x')).toBe('/home/x/Workspace/ClaudeProjects/sam-data/state/tg-groups.json')
   })
 })

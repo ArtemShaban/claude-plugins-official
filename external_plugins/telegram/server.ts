@@ -107,7 +107,7 @@ import {
   type VoiceJournal,
 } from './voice-delivery'
 import { createTelegramDownloader, type DownloadJournal } from './tg-download'
-import { chooseAccess, detectLockMode, lockOwnerId, lockedAccessReader, ownerGate } from './access-lock'
+import { chooseAccess, detectLockMode, lockOwnerId, lockedAccessReader, ownerGate, clientGroupsFile } from './access-lock'
 import { spawn } from 'child_process'
 import { createPollLiveness, createStartupLog, runStartupLoop } from './poll-liveness'
 import { createKeyboardMemory, editSuffix } from './edit-keyboard'
@@ -273,8 +273,11 @@ const TTS_CMD = ttsCmd(process.env)
 const MAX_DOWNLOAD_BYTES = 20 * 1024 * 1024
 
 // Locked mode (D-528(b)): the lock, or deny-all when it is missing / unreadable / invalid —
-// never the home copy (chooseAccess in access-lock.ts).
-const readLockedAccess = ACCESS_LOCK.locked ? lockedAccessReader(ACCESS_LOCK.file, safeStderr) : null
+// never the home copy (chooseAccess in access-lock.ts). Its groups: with the client's own word
+// over them, from sam-data (D-1565).
+const readLockedAccess = ACCESS_LOCK.locked
+  ? lockedAccessReader(ACCESS_LOCK.file, safeStderr, undefined, clientGroupsFile(homedir()))
+  : null
 
 const bot = new Bot(TOKEN ?? 'no-token-yet', TOKEN ? {} : {
   client: {
@@ -1042,7 +1045,8 @@ function accessSnapshot(): AccessSnapshot | undefined {
   const coOwners = readCoOwners(CO_OWNERS_FILE, line => safeStderr(line + '\n'))
   if (readLockedAccess) {
     const lock = readLockedAccess()
-    return lock.ok ? { groups: lock.access.groups, owner: lock.ownerChatId, coOwners } : undefined
+    // A broken groups file is not «nobody gives tasks there»: its repair would tell the owner of old rights as new.
+    return lock.ok && !lock.groupsBroken ? { groups: lock.access.groups, owner: lock.ownerChatId, coOwners } : undefined
   }
   return { groups: loadAccess().groups, owner: voiceOwnerId(), coOwners }
 }

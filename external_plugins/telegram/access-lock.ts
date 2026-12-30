@@ -4,6 +4,9 @@
 // the home copy the client's agent can write (spec sam-data
 // dev/analysis/2026-10-10-row25-d528-spec.md §2 C, OB-01 / OB-04; store moved by
 // dev/analysis/2026-10-16-row25-tg-access-lock-container-spec.md A′/B′).
+// The client's OWN GROUPS are the one exception (D-1565, sam-data
+// dev/analysis/2026-12-30-groups-inside-architect.md): his word on each group lives in his
+// sam-data, which his agent can write; core writes it after his own press, the plugin only reads.
 //
 // Locked mode is decided once, at start: the REAL platform is linux AND something exists at
 // LOCK_DIR. detectLockMode() itself reads no environment variable and no setting — its two
@@ -27,13 +30,20 @@
 //  * dmPolicy is never «pairing» (pairing counts as allowlist), `pending` is always empty;
 //  * the owner id is the lock's `ownerChatId`; ownerGate() drops every update while the
 //    client's config.json `user.telegram_chat_id` differs (an edited number makes the
-//    agent deaf, never makes a new owner).
+//    agent deaf, never makes a new owner);
+//  * groups: sam-data `state/tg-groups.json` = {"groups": {"<id>": entry | null}}, re-read on
+//    every call, goes over the lock's groups — an entry = that group, null = not connected, a
+//    group it does not name = as the lock has it. Our groups (support, alerts: they wake
+//    nobody) are always as the lock has them. DM people, policy, owner and text options come
+//    from the lock only; any other key of the file is ignored. No file = the lock's list; a
+//    broken one = only our groups, one stderr line per new reason.
 // Off mode (not linux, or nothing at LOCK_DIR) = today's behaviour, unchanged.
 //
 // Pure apart from the reads it is asked to make (same style as group-access.ts).
 
 import { lstatSync, readFileSync } from 'fs'
 import { join } from 'path'
+import { samDataDir } from './voice-delivery'
 
 export const LOCK_DIR = '/etc/sam-telegram-access'
 export const LOCK_FILE_NAME = 'access.json'
@@ -71,8 +81,11 @@ export type LockedAccess = {
 }
 
 export type LockRead =
-  | { ok: true; access: LockedAccess; ownerChatId: string }
+  // groupsBroken: the client's groups file is unusable, so `access` has only our groups.
+  | { ok: true; access: LockedAccess; ownerChatId: string; groupsBroken?: true }
   | { ok: false; reason: string }
+
+type Group = Record<string, unknown>
 
 const USER_ID = /^[0-9]{1,20}$/
 const OWNER_ID = /^[0-9]{5,20}$/
@@ -90,6 +103,25 @@ function isStringList(v: unknown): v is string[] {
 
 function isIdList(v: unknown, re: RegExp): v is string[] {
   return isStringList(v) && v.every(x => re.test(x))
+}
+
+function isObject(v: unknown): v is Record<string, unknown> {
+  return v != null && typeof v === 'object' && !Array.isArray(v)
+}
+
+// ["none"] = no member (the seed's support group, kit `--people none`): it matches no sender id.
+function isNobody(allowFrom: unknown): boolean {
+  return Array.isArray(allowFrom) && allowFrom.length === 1 && allowFrom[0] === NOBODY
+}
+
+/** Why `pol` under the key `gid` is no group of a list; null = it is one. */
+function groupError(gid: string, pol: unknown): string | null {
+  if (!GROUP_ID.test(gid)) return `group id ${JSON.stringify(gid)} is not a group chat id`
+  if (!isObject(pol)) return `group ${gid}: policy is not an object`
+  if (pol.allowFrom !== undefined && !isNobody(pol.allowFrom) && !isIdList(pol.allowFrom, USER_ID)) {
+    return `group ${gid}: allowFrom is not a list of user ids`
+  }
+  return null
 }
 
 /** Validate the lock's JSON text. Anything unexpected → { ok:false } (the caller denies all). */
@@ -110,19 +142,11 @@ export function parseLock(raw: string): LockRead {
   if (groupsIn == null || typeof groupsIn !== 'object' || Array.isArray(groupsIn)) {
     return { ok: false, reason: 'groups is not an object' }
   }
-  const groups: Record<string, Record<string, unknown>> = {}
+  const groups: Record<string, Group> = {}
   for (const [gid, pol] of Object.entries(groupsIn as Record<string, unknown>)) {
-    if (!GROUP_ID.test(gid)) return { ok: false, reason: `group id ${JSON.stringify(gid)} is not a group chat id` }
-    if (pol == null || typeof pol !== 'object' || Array.isArray(pol)) {
-      return { ok: false, reason: `group ${gid}: policy is not an object` }
-    }
-    const p = pol as Record<string, unknown>
-    // ["none"] = no member (the seed's support group, kit `--people none`): it matches no sender id.
-    const nobody = Array.isArray(p.allowFrom) && p.allowFrom.length === 1 && p.allowFrom[0] === NOBODY
-    if (p.allowFrom !== undefined && !nobody && !isIdList(p.allowFrom, USER_ID)) {
-      return { ok: false, reason: `group ${gid}: allowFrom is not a list of user ids` }
-    }
-    groups[gid] = { ...p }
+    const bad = groupError(gid, pol)
+    if (bad) return { ok: false, reason: bad }
+    groups[gid] = { ...(pol as Group) }
   }
   const access: LockedAccess = {
     // «pairing» (or anything else) counts as allowlist; only an explicit «disabled» is kept.
@@ -139,8 +163,58 @@ export function parseLock(raw: string): LockRead {
   return { ok: true, access, ownerChatId: o.ownerChatId }
 }
 
+const readText = (p: string): string => readFileSync(p, 'utf8')
+
+/** The client's groups file (D-1565). Derived from HOME only: no variable and no setting moves it (scar B-1). */
+export function clientGroupsFile(home: string): string {
+  return join(samDataDir(home), 'state', 'tg-groups.json')
+}
+
+/** The client's word per group; null = he took the bot out of it. */
+export type ClientGroups = { ok: true; groups: Record<string, Group | null> } | { ok: false; reason: string }
+
+/** Read + validate the client's groups file; no file = no word on any group. Never throws. */
+export function readClientGroups(file: string, read: (p: string) => string = readText): ClientGroups {
+  let raw: string
+  try {
+    raw = read(file)
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException).code
+    return code === 'ENOENT' ? { ok: true, groups: {} } : { ok: false, reason: `unreadable (${code ?? 'error'})` }
+  }
+  let j: unknown
+  try {
+    j = JSON.parse(raw)
+  } catch {
+    return { ok: false, reason: 'not JSON' }
+  }
+  if (!isObject(j) || !isObject(j.groups)) return { ok: false, reason: '`groups` is not an object' }
+  for (const [gid, pol] of Object.entries(j.groups)) {
+    const bad = groupError(gid, pol === null ? {} : pol) // null is a word too; its key is checked all the same
+    if (bad) return { ok: false, reason: bad }
+  }
+  return { ok: true, groups: j.groups as Record<string, Group | null> }
+}
+
+/** Our support and alerts groups: they wake nobody. The same test as `ours` of core tools/lib/tg_groups.py look(). */
+function isOurs(p: Group): boolean {
+  return p.team !== true && (p.wakeOnMention === false || isNobody(p.allowFrom))
+}
+
+/** The groups in force: the client's word over the lock's list, except on our groups. A broken file → only ours. */
+export function groupsInForce(lock: Record<string, Group>, client: ClientGroups): Record<string, Group> {
+  const ours = Object.fromEntries(Object.entries(lock).filter(([, p]) => isOurs(p)))
+  if (!client.ok) return ours
+  const out = { ...lock }
+  for (const [gid, p] of Object.entries(client.groups)) {
+    if (p === null) delete out[gid]
+    else out[gid] = p
+  }
+  return { ...out, ...ours }
+}
+
 /** Read + validate the lock file. Never throws. */
-export function readLock(file: string, read: (p: string) => string = p => readFileSync(p, 'utf8')): LockRead {
+export function readLock(file: string, read: (p: string) => string = readText): LockRead {
   let raw: string
   try {
     raw = read(file)
@@ -151,20 +225,31 @@ export function readLock(file: string, read: (p: string) => string = p => readFi
 }
 
 /**
- * The access to use in locked mode: the lock's list, or deny-all with one stderr line per NEW
- * reason (a broken lock does not flood the log on every update; a fixed lock re-arms it).
+ * The access to use in locked mode: the lock's list with the client's word on its groups over it
+ * (`groupsFile`), or deny-all. One stderr line per NEW reason (a broken file does not flood the
+ * log on every update; a fixed one re-arms it).
  */
 export function lockedAccessReader(
   file: string,
   log: (line: string) => void,
   read?: (p: string) => string,
+  groupsFile?: string,
 ): () => LockRead & { access: LockedAccess } {
   let lastReason: string | null = null
+  let lastGroupsReason: string | null = null
   return () => {
     const r = readLock(file, read)
     if (r.ok) {
       lastReason = null
-      return r
+      if (groupsFile === undefined) return r
+      const client = readClientGroups(groupsFile, read)
+      const reason = client.ok ? null : client.reason
+      if (reason !== null && reason !== lastGroupsReason) {
+        log(`telegram channel: client groups ${groupsFile} ${reason} — only our groups stay (D-1565)\n`)
+      }
+      lastGroupsReason = reason
+      r.access.groups = groupsInForce(r.access.groups, client)
+      return client.ok ? r : { ...r, groupsBroken: true }
     }
     if (r.reason !== lastReason) {
       log(`telegram channel: access lock ${file} ${r.reason} — delivering nothing (D-528)\n`)

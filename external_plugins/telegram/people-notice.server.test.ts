@@ -215,6 +215,30 @@ for (const locked of [false, true]) describe(locked ? "the host's list" : 'the n
     await it.until('his archive', () => existsSync(store) && readdirSync(store).some(f => f.endsWith('.jsonl') && readFileSync(join(store, f), 'utf8').includes(ALL)))
   })
 
+  if (locked) each('the client\'s own file (D-1565): a person and everyone are one line each; the same rights carried over and a broken file give none', async it => {
+    const file = (groups: Record<string, unknown> | string) => it.put(join(it.data, 'state', 'tg-groups.json'), typeof groups === 'string' ? groups : JSON.stringify({ groups }))
+    it.list({ [TEAM]: team([ANNA]), [PLAIN]: plain([OWNER]) })
+    await it.start()
+    await it.until('the line for the right the host gave', () => it.sent().length === 1)
+    file({ [TEAM]: team([ANNA]), [PLAIN]: plain([OWNER]) }) // carried over
+    await it.quiet(RETRY)
+    expect(it.sent().length).toBe(1)
+    file({ [TEAM]: team([ANNA]), [PLAIN]: plain([OWNER, ANNA]) })
+    await it.until('one person', () => it.sent().length === 2)
+    file({ [TEAM]: team('all'), [PLAIN]: plain([OWNER, ANNA]) })
+    await it.until('everyone', () => it.sent().length === 3)
+    file('{')
+    await it.until('the broken file read', () => it.stderr().includes('not JSON'))
+    await sleep(RETRY)
+    file({ [TEAM]: team('all'), [PLAIN]: plain([OWNER, ANNA]) })
+    await it.quiet(RETRY)
+    expect(it.sent()).toEqual([[OWNER, SOME], [OWNER, SOME], [OWNER, ALL]])
+    // Connected by the client, never heard from: it gets its name (groups-seen.ts).
+    const added = '-1007778889990'
+    file({ [added]: team() })
+    await it.until('the added group named', () => it.calls().some(c => c.method === 'getChat' && String(c.chat_id) === added))
+  })
+
   if (!locked) for (const when of ['before the title is asked', 'while the names are asked']) for (const end of ['set back', 'kept and restarted']) {
     each(`config.json names another allowed person ${when} → nobody gets the line; ${end} → one line`, async it => {
       it.list({ [TEAM]: team() })
