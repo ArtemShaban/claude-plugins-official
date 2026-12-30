@@ -183,10 +183,11 @@ describe('A3: packets of a group and of a topic', () => {
 describe('A4: writing by place', () => {
   const WRITES = -1008000000001 // its topic 7 is read-only
   const READS = -1008000000002 // its topic 7 may be written to
-  const it = install(false, {
+  const groups = {
     [WRITES]: { ...TEAM, topics: { '7': { postPolicy: 'gated' } } },
     [READS]: { ...TEAM, postPolicy: 'gated', topics: { '7': { postPolicy: 'open' } } },
-  })
+  }
+  const it = install(false, groups)
   const at: Record<string, { topic: number; general: number }> = {}
   let doc: string
   beforeAll(async () => {
@@ -242,4 +243,32 @@ describe('A4: writing by place', () => {
       expect(all(await run(chat, unknown), s => s.includes('not known'))).toEqual([])
     }
   })
+  test('only reply_to in a writing topic of a read-only group: every part, file and voice carries the topic, so nothing lands in General', async () => {
+    const long = 'слово '.repeat(1500) // 9000 characters, three parts
+    const calls: [string, Record<string, unknown>, string[]][] = [
+      ['long', { text: long }, ['sendMessage', 'sendMessage', 'sendMessage']],
+      ['short', { text: 'x' }, ['sendMessage']],
+      ['table', { text: '| a | b |\n|---|---|\n| 1 | 2 |' }, ['sendRichMessage']],
+      ['long and a file', { text: long, files: [doc] }, ['sendMessage', 'sendMessage', 'sendMessage', 'sendDocument']],
+      ['voice with the text in it', { text: 'x', voice: true }, ['sendVoice']],
+      ['long and a voice', { text: long, voice: true }, ['sendMessage', 'sendMessage', 'sendMessage', 'sendVoice']],
+    ]
+    for (const options of [{}, { replyToMode: 'off' }]) {
+      it.list(groups, options)
+      for (const [name, args, methods] of calls) {
+        const from = it.calls().length
+        const r = await it.call('reply', { chat_id: String(READS), reply_to: String(at[READS].topic), ...args })
+        expect(r.error, r.text).toBe(false)
+        const sent = it.calls().slice(from).filter(c => c.startsWith('send')).map(c => {
+          const i = c.indexOf(' ')
+          return [c.slice(0, i), Number(JSON.parse(c.slice(i + 1)).message_thread_id)]
+        })
+        expect(sent, `${name}, ${JSON.stringify(options)}`).toEqual(methods.map(m => [m, 7]))
+      }
+    }
+    // A writing group: a reply to a message in no topic gets none added.
+    const from = it.calls().length
+    await it.call('reply', { chat_id: String(WRITES), reply_to: String(at[WRITES].general), text: 'x' })
+    expect(it.calls().slice(from).find(c => c.startsWith('sendMessage'))).not.toContain('message_thread_id')
+  }, 30000)
 })

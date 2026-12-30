@@ -68,7 +68,11 @@ const FILE = ${JSON.stringify(updatesFile)}
 const fake = async (url: any, init?: any) => {
   const method = String(url).split('/').pop()!
   let payload: any = {}
-  try { payload = JSON.parse(init?.body ?? '{}') } catch {}
+  if (init?.body != null && typeof init.body !== 'string') { // a file: a multipart stream; its plain fields are the payload
+    const parts: Uint8Array[] = []
+    for await (const c of init.body) parts.push(typeof c === 'string' ? Buffer.from(c) : c)
+    for (const [, k, v] of Buffer.concat(parts).toString('latin1').matchAll(/name="([^"]+)"\\r\\n\\r\\n([^\\r]*)\\r\\n/g)) payload[k] = v
+  } else try { payload = JSON.parse(init?.body ?? '{}') } catch {}
   appendFileSync(${JSON.stringify(callsLog)}, method + ' ' + JSON.stringify(payload) + '\\n')
   let result: unknown = true
   if (method === 'getMe') result = ${JSON.stringify(botUser)}
@@ -107,6 +111,8 @@ export function install(locked: boolean, groups: Record<string, unknown>) {
   const updatesFile = join(dir, 'updates.json')
   const preload = join(dir, 'preload.ts')
   const callsLog = join(dir, 'calls.log')
+  const tts = join(dir, 'tts.sh') // text, output file, language
+  writeFileSync(tts, 'printf ogg > "$2"\n')
   writeFileSync(callsLog, '')
   writeFileSync(preload, preloadSource(lockDir, updatesFile, callsLog))
   const notes: Note[] = []
@@ -133,9 +139,9 @@ export function install(locked: boolean, groups: Record<string, unknown>) {
     stderr: () => stderr,
     calls: () => readFileSync(callsLog, 'utf8').split('\n').filter(Boolean),
     /** Another list of groups, while the server runs. */
-    list(next: Record<string, unknown>) {
+    list(next: Record<string, unknown>, options: Record<string, unknown> = {}) {
       const file = locked ? join(lockDir, 'access.json') : join(stateDir, 'access.json')
-      writeFileSync(file + '.new', JSON.stringify({ ...access, groups: next, ...(locked ? { ownerChatId: ids.owner } : { pending: {} }) }))
+      writeFileSync(file + '.new', JSON.stringify({ ...access, ...options, groups: next, ...(locked ? { ownerChatId: ids.owner } : { pending: {} }) }))
       renameSync(file + '.new', file)
     },
     feed(us: unknown[]) {
@@ -145,7 +151,7 @@ export function install(locked: boolean, groups: Record<string, unknown>) {
     async start() {
       const c = Bun.spawn(['bun', '--preload', preload, join(import.meta.dir, 'server.ts')], {
         cwd: import.meta.dir,
-        env: { PATH: process.env.PATH ?? '/usr/bin:/bin', HOME: dir, TELEGRAM_STATE_DIR: stateDir, TELEGRAM_BOT_TOKEN: '1:test' },
+        env: { PATH: process.env.PATH ?? '/usr/bin:/bin', HOME: dir, TELEGRAM_STATE_DIR: stateDir, TELEGRAM_BOT_TOKEN: '1:test', SAM_TTS_CMD: `sh ${tts}` },
         stdin: 'pipe', stdout: 'pipe', stderr: 'pipe',
       })
       child = c

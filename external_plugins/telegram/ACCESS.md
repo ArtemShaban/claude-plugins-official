@@ -83,7 +83,9 @@ own» below), so a call is judged by every place it names: `message_thread_id`,
 and for `reply_to`, `react` and `edit_message` the topic of that message, looked up
 in the archive (theirs and ours). A message the archive does not know is
 refused when some topic of the group differs from the group in writing, else the
-group decides. The refusal names the read-only place and says that the answer goes
+group decides. In a read-only group a `reply` that names only `reply_to` in a writing
+topic carries that topic on every part, file and voice, so nothing lands in
+«General». The refusal names the read-only place and says that the answer goes
 to the owner's private chat.
 
 ```

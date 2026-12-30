@@ -724,7 +724,10 @@ function voiceOwnerId(): string | undefined {
 // read-only refuses every outbound tool call until the owner reopens it, and so
 // does one topic of a team group. `named` = the places the call names: a topic,
 // a message (its topic is asked from the archive, only where topics differ).
-function assertAllowedChat(chat_id: string, named: { topic?: number; message?: number } = {}): void {
+// Returns the topic every send of the call must carry when it named only a message:
+// the group is read-only and that message's topic is what allows the call, so a part
+// sent without the topic would land in the read-only General.
+function assertAllowedChat(chat_id: string, named: { topic?: number; message?: number } = {}): number | undefined {
   const access = loadAccess()
   const group = access.groups[chat_id]
   const topics: NamedTopic[] = named.topic != null ? [named.topic] : []
@@ -733,6 +736,9 @@ function assertAllowedChat(chat_id: string, named: { topic?: number; message?: n
   }
   const result = checkOutboundAllowed(access, chat_id, topics.length > 0 ? topics : [null])
   if (!result.allowed) throw new Error(result.reason)
+  // In a read-only group only a topic of its own setting passed the check above: never a reply thread's number.
+  if (named.topic != null || group == null || placeInForce(group).write) return undefined
+  return topics[0] ?? undefined
 }
 
 // What is in force in a group or its topic now (group-access.ts placeInForce). A piece that cannot be read is said once
@@ -1415,8 +1421,9 @@ mcp.setRequestHandler(CallToolRequestSchema, async req => {
         const chat_id = args.chat_id as string
         const text = args.text as string
         const reply_to = args.reply_to != null ? Number(args.reply_to) : undefined
-        const message_thread_id =
-          args.message_thread_id != null ? Number(args.message_thread_id) : undefined
+        const named_topic = args.message_thread_id != null ? Number(args.message_thread_id) : undefined
+        const topicOfReply = assertAllowedChat(chat_id, { topic: named_topic, message: reply_to })
+        const message_thread_id = named_topic ?? topicOfReply
         const files = (args.files as string[] | undefined) ?? []
         // Default 'auto': convert common markdown (**bold**, `code`, links,
         // lists, headers, ...) to Telegram formatting automatically, with a
@@ -1436,8 +1443,6 @@ mcp.setRequestHandler(CallToolRequestSchema, async req => {
           ...(message_thread_id != null ? { message_thread_id } : {}),
           ...(silent ? { disable_notification: true as const } : {}),
         }
-
-        assertAllowedChat(chat_id, { topic: message_thread_id, message: reply_to })
 
         // «Да / Нет» buttons (D-890, yes-no.ts): refused with checklist/files/voice/secretary.
         const yesNo = wantsYesNo({ yes_no: args.yes_no, checklist: args.checklist, files, voice: args.voice, as_owner_to: args.as_owner_to })
