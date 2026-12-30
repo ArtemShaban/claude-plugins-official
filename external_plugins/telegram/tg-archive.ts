@@ -15,7 +15,7 @@
 // Who is "allowed" is decided by gate() in server.ts (the ONE allowlist); this
 // module only writes. Pure fs, no grammy import, so it is unit-testable.
 
-import { appendFileSync, closeSync, existsSync, mkdirSync, openSync, readFileSync, writeFileSync, writeSync } from 'fs'
+import { appendFileSync, closeSync, existsSync, mkdirSync, openSync, readdirSync, readFileSync, writeFileSync, writeSync } from 'fs'
 import { basename, join } from 'path'
 import type { MessageOrigin } from 'grammy/types'
 import { groupBufferPath } from './group-buffer'
@@ -149,6 +149,28 @@ export function ensureChatDir(root: string, chatId: string): string {
 export function appendArchive(root: string, line: ArchiveLine): void {
   ensureChatDir(root, line.chat_id)
   appendFileSync(archiveFilePath(root, line.chat_id, line.ts), JSON.stringify(line) + '\n', { mode: 0o600 })
+}
+
+/**
+ * The topic of a stored message, ours or theirs: its thread number, null = none, undefined = the archive does not know
+ * the message. Throws on a file that is there and cannot be read.
+ */
+export function archivedTopic(root: string, chatId: string, msgId: number): number | null | undefined {
+  const dir = archiveChatDir(root, chatId)
+  if (!Number.isInteger(msgId) || !existsSync(dir)) return undefined
+  const months = readdirSync(dir).filter(n => /^\d{4}-\d{2}(\.out)?\.jsonl$/.test(n)).sort().reverse()
+  let known: null | undefined
+  for (const name of months) {
+    for (const line of readFileSync(join(dir, name), 'utf8').split('\n')) {
+      if (!line.includes(`"msg_id":${msgId}`)) continue
+      let row: { msg_id?: unknown; thread_id?: unknown }
+      try { row = JSON.parse(line) } catch { continue } // a torn line knows nothing
+      if (row.msg_id !== msgId) continue
+      if (typeof row.thread_id === 'number') return row.thread_id
+      known = null
+    }
+  }
+  return known
 }
 
 // ── Forum topic names (spec sam-data dev/analysis/2026-11-19-tg-topic-name-spec.md, owner tg 49767 / 49776) ──

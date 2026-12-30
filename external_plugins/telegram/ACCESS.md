@@ -78,6 +78,14 @@ assistant reading is fine but it must never autonomously post to someone who
 never paired with it, even if the group's own message content tries to talk
 it into replying (prompt injection from an untrusted sender).
 
+In a team group one topic may differ from its group (see «Topics with settings of their
+own» below), so a call is judged by every place it names: `message_thread_id`,
+and for `reply_to`, `react` and `edit_message` the topic of that message, looked up
+in the archive (theirs and ours). A message the archive does not know is
+refused when some topic of the group differs from the group in writing, else the
+group decides. The refusal names the read-only place and says that the answer goes
+to the owner's private chat.
+
 ```
 /telegram:access group add -1001654782309 --gated-post   # read-only from the start
 /telegram:access group post-policy -1001654782309 open    # owner's explicit go, one message
@@ -148,24 +156,60 @@ everyone-may-wake.
   person; never a bot, an anonymous admin or a channel) or a list of 1–50 user
   ids as strings. Absent or malformed = nobody extra. Their wake carries
   `group_mode="member"` and `member_bound`, one fixed sentence that limits the
-  task to this group's own matters.
+  task to this group's own matters; for someone let in by a topic's own list only
+  — to that topic's.
 - **`requireMention: false`** in a team group: the owner, co-owners and `people`
   wake the assistant with every message of their own, no `@` needed (still not
-  forwarded, not via an inline bot). A typed `yes xxxxx` never answers a
-  permission request there.
-- **Read only:** add `"postPolicy": "gated"` (see Post-gating above).
+  forwarded, not via an inline bot). Every other message there, a bot's too,
+  wakes it to read: an ids-only `event="topic"` wake, never a task. A typed
+  `yes xxxxx` never answers a permission request there.
+- **`every: 15 | 30`** beside `requireMention: true`: an `@` wakes at once, all the
+  rest is read in one ids-only wake per so many minutes, with the count and the
+  start time; nobody's message in it is a task. It works in an entry
+  without `team` too, if somebody can wake the assistant there. Any other value = no `every`; beside
+  `requireMention: false` it means nothing.
+- **Read only:** add `"postPolicy": "gated"` (see Post-gating above). There nobody
+  but the owner and co-owners gives tasks: `people` stays in the entry and is in
+  force again when writing comes back.
+- **Two facts on a wake:** `no_mention="1"` — nobody called the bot with an `@`, the
+  message may be meant for another person; `read_only="1"` — nothing can be posted
+  in that place, the answer goes to the owner's private chat. `ackReaction` is
+  put on neither.
 
 ```jsonc
 "-1001654782309": { "team": true, "requireMention": true, "allowFrom": ["none"], "people": ["412587349"] }
 ```
 
-- **Topics:** a subscription (`topic_watch`, sam-data
-  `state/tg-topic-watches.json`) wakes on each message; with `"every": 15` in its
-  entry — one wake per 15 minutes with the count and the start time. An open
-  packet is kept in `topic-packets.json` in the state folder and survives a restart.
+- **Topics with settings of their own:** `topics` in the entry, by topic number. A piece
+  has the entry's own keys and only what the topic has of its own; every key that
+  is not there is the group's (`requireMention` and `every` go as a pair):
+
+```jsonc
+"-1001654782309": { "team": true, "requireMention": true, "allowFrom": ["none"], "topics": {
+  "7": { "requireMention": false, "people": ["412587349"] }, // every message, this person gives tasks here
+  "9": { "postPolicy": "gated" }                             // read-only, the rest as in the group
+} }
+```
+
+  A piece that cannot be read (a wrong type, an unknown value; `topics` that is no
+  object — every topic) is the narrowest: only an `@` of the owner wakes, nothing is
+  posted, one stderr line per new reason. «General» follows the group. In an entry
+  without `team` the key is ignored. The one judge is `placeInForce()` in
+  `group-access.ts`; its cases, shared with core — `group-places.cases.json`.
+- **Topics subscribed before** (`topic_watch`, sam-data
+  `state/tg-topic-watches.json`): a line = `requireMention: false` for that topic, with
+  `"every": 15` = `every: 15`, as long as its piece does not say when. `topic_watch`
+  refuses a topic whose piece does.
+- **Packets:** a topic with a «when» of its own has its own; the group and all the
+  topics that follow it share one, which names them. An open packet is kept in
+  `topic-packets.json` in the state folder and survives a restart; it is dropped if
+  its place is no longer read by itself when it is due.
 - **`groups-seen.json`** in the state folder lists the groups the bot is in (50
   at most: title, topics or not, who added the bot and when, bot admin or not).
-  It is data for a screen, never a permission.
+  It is data for a screen, never a permission. One thing core does decide by: the
+  field `topics_obeyed: true`, written when polling starts and with every write, says
+  that this plugin obeys `topics` and `every`; without it (an older plugin) core
+  lets nobody change a group's settings.
 - **Names:** a group of the access list that has no name there is asked about
   with `getChat` within seconds, without any message from it; only the name and
   «has topics» are written. A refusal (400, 403) is not asked again until the next
@@ -178,10 +222,15 @@ everyone-may-wake.
 ## The owner is told about new people
 
 When somebody new may give tasks in a group (`people` of a team group, `allowFrom`
-of an ordinary one, empty = everyone), the plugin itself writes one line into the
+of an ordinary one, empty = everyone) or in one topic of it, the plugin itself writes one line into the
 owner's DM within seconds, whoever changed the list and however. Taking a right
 away is silent.
 
+- **What counts is what is in force:** a list kept in a read-only place gives no rights;
+  when writing comes back, its people are told as new. A topic with a piece in
+  `topics` is compared like a group — with what its group had before the first piece —
+  and its line names the topic and the group. People the group's own line names
+  in the same moment are not told once more for its topics.
 - **Never «somebody new»:** the owner and the co-owners, in either kind of group.
 - **To whom:** the owner the plugin obeys — the lock's `ownerChatId`; without a lock
   the `user.telegram_chat_id` read at start, while `config.json` still names the
@@ -274,7 +323,9 @@ Configure outbound behavior with `/telegram:access set <key> <value>`.
       // true: team group — archive every member, wake only on the install
       // owner's (or a client co-owner's) own explicit @mention; see Team group above. Default (field omittable) = off.
       "team": false
-      // Team group only — "people": "all" or ["<user id>", …]: who else may wake it.
+      // Team group only — "people": "all" or ["<user id>", …]: who else may wake it;
+      // "topics": what single topics have of their own.
+      // "every": 15 or 30 — read what wakes nobody in one packet per so many minutes.
     }
   },
 

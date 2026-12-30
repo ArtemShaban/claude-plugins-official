@@ -310,3 +310,31 @@ describe('groups-seen names (D-1565)', () => {
     it.clean()
   })
 })
+
+describe('the mark «topics are obeyed» (spec 2026-12-30-groups-topics P8)', () => {
+  const withFile = (run: (file: string) => void) => {
+    const dir = mkdtempSync(join(tmpdir(), 'tg-seen-mark-'))
+    try { run(join(dir, 'groups-seen.json')) } finally { rmSync(dir, { recursive: true, force: true }) }
+  }
+  const read = (file: string) => JSON.parse(readFileSync(file, 'utf8'))
+  test('mark() writes it at once: no file, a file of an older plugin (its groups stay), a broken file', () => {
+    const groups = { '-1': { title: 'Работа', forum: true, seen_at: '2026-12-30T00:00:00.000Z' } }
+    for (const [before, after] of [[undefined, {}], [JSON.stringify({ groups }), groups], ['{broken', {}]] as const) {
+      withFile(file => {
+        if (before !== undefined) writeFileSync(file, before)
+        createGroupsSeen(file, () => {}).mark()
+        expect(read(file)).toEqual({ topics_obeyed: true, groups: after })
+      })
+    }
+  })
+  test('every later write carries it', () => withFile(file => {
+    createGroupsSeen(file, () => {})({ message: { chat: { id: -2, type: 'supergroup', title: 'Чат' } } })
+    expect(read(file).topics_obeyed).toBe(true)
+    expect(Object.keys(read(file).groups)).toEqual(['-2'])
+  }))
+  test('a file that cannot be written → one log line, no throw', () => {
+    const logs: string[] = []
+    createGroupsSeen('/dev/null/x/groups-seen.json', l => logs.push(l)).mark()
+    expect(logs.length).toBeGreaterThan(0)
+  })
+})

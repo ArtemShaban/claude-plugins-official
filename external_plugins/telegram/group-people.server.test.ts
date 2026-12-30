@@ -4,32 +4,28 @@
  * MATRIX = every sender × message × who × when with its expected wake; group-people.cases.json = the case table shared
  * with core and the host.
  *
- * STATE ISOLATION (dev-rules §1.2): HOME, TELEGRAM_STATE_DIR and the lock folder are a fresh mkdtemp dir; the preload
- * points access-lock.ts's LOCK_DIR there and sets process.platform to 'linux' (production code has no seam).
+ * «every message» reads what gives no task too (2026-12-30-groups-topics-spec.md R2): an ids-only wake.
+ * STATE ISOLATION: group-server.fake.ts.
  */
 import { afterAll, beforeAll, describe, expect, test } from 'bun:test'
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, writeFileSync } from 'fs'
-import { tmpdir } from 'os'
+import { readFileSync, writeFileSync } from 'fs'
 import { join } from 'path'
 import CASES from './group-people.cases.json'
-import { MEMBER_BOUND, mayGiveTasks, type GroupGatePolicy } from './group-access'
+import { MEMBER_BOUND } from './group-access'
+import { NOW_S, body, botUser, ids, install, message, upcomingId, type Note } from './group-server.fake'
 
-const BOT = 'test_bot'
-const NOW_S = Math.floor(Date.now() / 1000)
-const ids = CASES.ids as Record<string, string>
 const entries = CASES.entries as Record<string, Record<string, unknown>>
-type Wake = 'team' | 'member' | 'woken without a mode' | null
-type Note = { content: string; meta: Record<string, string> }
+type Wake = 'team' | 'member' | 'read' | 'woken without a mode' | null
 
-// One letter per message kind, in this order: t = team, m = member, . = archived only.
+// One letter per message kind, in this order: t = team, m = member, r = read (ids only), . = archived only.
 const KINDS = ['at', 'reply', 'plain', 'forwarded_at', 'inline_at'] as const
 const MATRIX: Record<string, Record<string, string>> = {
   owner_called:     { owner: 't....', coowner: 't....', person: '.....', other: '.....', bot: '.....', anon_admin: '.....' },
-  owner_every:      { owner: 'ttt..', coowner: 'ttt..', person: '.....', other: '.....', bot: '.....', anon_admin: '.....' },
+  owner_every:      { owner: 'tttrr', coowner: 'tttrr', person: 'rrrrr', other: 'rrrrr', bot: 'rrrrr', anon_admin: 'rrrrr' },
   people_called:    { owner: 't....', coowner: 't....', person: 'm....', other: '.....', bot: '.....', anon_admin: '.....' },
-  people_every:     { owner: 'ttt..', coowner: 'ttt..', person: 'mmm..', other: '.....', bot: '.....', anon_admin: '.....' },
+  people_every:     { owner: 'tttrr', coowner: 'tttrr', person: 'mmmrr', other: 'rrrrr', bot: 'rrrrr', anon_admin: 'rrrrr' },
   all_called:       { owner: 't....', coowner: 't....', person: 'm....', other: 'm....', bot: '.....', anon_admin: '.....' },
-  all_every:        { owner: 'ttt..', coowner: 'ttt..', person: 'mmm..', other: 'mmm..', bot: '.....', anon_admin: '.....' },
+  all_every:        { owner: 'tttrr', coowner: 'tttrr', person: 'mmmrr', other: 'mmmrr', bot: 'rrrrr', anon_admin: 'rrrrr' },
   malformed_people: { owner: 't....', coowner: 't....', person: '.....', other: '.....', bot: '.....', anon_admin: '.....' },
   read_only:        { owner: 't....', coowner: 't....', person: '.....', other: '.....', bot: '.....', anon_admin: '.....' },
 }
@@ -42,35 +38,6 @@ const MALFORMED: unknown[] = [
 const chatOf: Record<string, number> = Object.fromEntries(Object.keys(entries).map((e, i) => [e, -1001000000001 - i]))
 const malformedChat = (i: number) => -1002000000001 - i
 const SERVICE_CHAT = -1003000000001 // people = the service ids themselves
-const mention = [{ type: 'mention', offset: 0, length: BOT.length + 1 }]
-const botUser = { id: 1, is_bot: true, first_name: 'bot', username: BOT }
-
-function body(kind: string): Record<string, unknown> {
-  const at = { text: `@${BOT} сделай`, entities: mention }
-  switch (kind) {
-    case 'at': return at
-    case 'reply': return { text: 'ответ', reply_to_message: { message_id: 1, date: NOW_S, chat: { id: 1, type: 'supergroup' }, from: botUser, text: 'x' } }
-    case 'plain': return { text: 'просто' }
-    case 'forwarded_at': return { ...at, forward_origin: { type: 'user', date: 1, sender_user: { id: 5, is_bot: false, first_name: 'x' } } }
-    case 'inline_at': return { ...at, via_bot: { id: 77, is_bot: true, first_name: 'gif', username: 'gif' } }
-  }
-  throw new Error('unknown message kind ' + kind)
-}
-let nextId = 1000
-function message(chat: number, who: string, extra: Record<string, unknown>) {
-  const id = nextId++
-  return {
-    update_id: id,
-    message: {
-      message_id: id, date: NOW_S,
-      chat: { id: chat, type: 'supergroup', title: 'Группа' },
-      from: { id: Number(ids[who] ?? who), is_bot: who === 'bot' || who === 'anon_admin', first_name: who, username: who },
-      ...(who === 'anon_admin' ? { sender_chat: { id: chat, type: 'supergroup', title: 'Группа' } } : {}),
-      ...extra,
-    },
-  }
-}
-
 const updates: any[] = []
 const expected: { id: number; chat: number; wake: Wake; coowner: Wake; what: string }[] = []
 function add(what: string, chat: number, who: string, extra: Record<string, unknown>, wake: Wake, noCoowners: Wake = wake) {
@@ -78,7 +45,7 @@ function add(what: string, chat: number, who: string, extra: Record<string, unkn
   updates.push(u)
   expected.push({ id: u.update_id, chat, wake: noCoowners, coowner: wake, what })
 }
-const L: Record<string, Wake> = { t: 'team', m: 'member', '.': null }
+const L: Record<string, Wake> = { t: 'team', m: 'member', r: 'read', '.': null }
 for (const [entry, rows] of Object.entries(MATRIX)) {
   for (const [who, row] of Object.entries(rows)) {
     KINDS.forEach((kind, i) =>
@@ -92,17 +59,17 @@ for (const c of CASES.wakes) {
 }
 MALFORMED.forEach((v, i) => add(`people = ${JSON.stringify(v).slice(0, 60)}`, malformedChat(i), 'person', body('at'), null))
 for (const s of ['777000', '1087968824', '136817688']) add(`service id ${s} in people`, SERVICE_CHAT, s, body('at'), null)
-add('a linked channel under «all»', chatOf.all_every, '777000', { ...body('plain'), sender_chat: { id: -1009, type: 'channel', title: 'c' } }, null)
+add('a linked channel under «all»', chatOf.all_every, '777000', { ...body('plain'), sender_chat: { id: -1009, type: 'channel', title: 'c' } }, 'read')
 // A typed permission answer in a group: old_list wants a mention, and a reply to the bot is one there.
-const PERM = nextId
+const PERM = upcomingId()
 const YES = { text: 'yes abcde' }
 add('a permission answer, all', chatOf.all_every, 'other', YES, 'member')
 add('a permission answer, people', chatOf.people_every, 'person', YES, 'member')
 add('a permission answer, old_everyone', chatOf.old_everyone, 'other', YES, 'woken without a mode')
 add('a permission answer, old_everyone, the owner', chatOf.old_everyone, 'owner', YES, 'woken without a mode')
 add('a permission answer, old_list', chatOf.old_list, 'person', { ...body('reply'), ...YES }, 'woken without a mode')
-const PERM_END = nextId
-add('a kind without a handler under «all» × every', chatOf.all_every, 'other', { dice: { emoji: '🎲', value: 3 } }, null)
+const PERM_END = upcomingId()
+add('a kind without a handler under «all» × every', chatOf.all_every, 'other', { dice: { emoji: '🎲', value: 3 } }, 'read')
 
 const ADDED = -1004000000001
 updates.push({ update_id: 5001, my_chat_member: {
@@ -113,136 +80,6 @@ updates.push({ update_id: 5001, my_chat_member: {
 updates.push({ update_id: 8999, message: { message_id: 8999, date: NOW_S, chat: { id: Number(ids.owner), type: 'private' }, from: { id: Number(ids.owner), is_bot: false, first_name: 'o', username: 'o' }, text: 'yes fghij', entities: [{ type: 'text_link', offset: 4, length: 5, url: 'https://example.com/' }] } })
 // Last: his DM. When it is archived, everything above went through (updates are handled in order).
 updates.push({ update_id: 9000, message: { message_id: 9000, date: NOW_S, chat: { id: Number(ids.owner), type: 'private' }, from: { id: Number(ids.owner), is_bot: false, first_name: 'o', username: 'o' }, text: 'конец' } })
-
-function preloadSource(lockDir: string, updatesFile: string, callsLog: string): string {
-  return /* ts */ `
-import { appendFileSync, existsSync, readFileSync, renameSync } from 'fs'
-import { plugin } from 'bun'
-Object.defineProperty(process, 'platform', { value: 'linux' })
-plugin({
-  name: 'test-lock-dir',
-  setup(build) {
-    build.onLoad({ filter: /access-lock\\.ts$/ }, async args => {
-      const src = await Bun.file(args.path).text()
-      const out = src.replace("'/etc/sam-telegram-access'", ${JSON.stringify(JSON.stringify(lockDir))})
-      if (out === src) throw new Error('test preload: LOCK_DIR constant not found')
-      return { contents: out, loader: 'ts' }
-    })
-  },
-})
-const FILE = ${JSON.stringify(updatesFile)}
-const fake = async (url: any, init?: any) => {
-  const method = String(url).split('/').pop()!
-  let payload: any = {}
-  try { payload = JSON.parse(init?.body ?? '{}') } catch {}
-  appendFileSync(${JSON.stringify(callsLog)}, method + ' ' + JSON.stringify(payload) + '\\n')
-  let result: unknown = true
-  if (method === 'getMe') result = ${JSON.stringify(botUser)}
-  else if (method === 'getUpdates') {
-    await new Promise(r => setTimeout(r, 100))
-    result = []
-    if (existsSync(FILE)) { result = JSON.parse(readFileSync(FILE, 'utf8')); renameSync(FILE, FILE + '.done') }
-  } else if (method.startsWith('send')) result = { message_id: 99, date: 0, chat: { id: 1, type: 'private' }, text: 'x' }
-  return new Response(JSON.stringify({ ok: true, result }), { headers: { 'content-type': 'application/json' } })
-}
-globalThis.fetch = fake as any
-require('node-fetch').default = fake
-`
-}
-
-/** One install in a temp dir; start() may be called again after stop() — a restart on the same state. */
-function install(locked: boolean, groups: Record<string, unknown>) {
-  const dir = mkdtempSync(join(tmpdir(), 'tg-people-'))
-  const lockDir = join(dir, locked ? 'lock' : 'no-lock-here')
-  const stateDir = join(dir, 'state')
-  const data = join(dir, 'Workspace', 'ClaudeProjects', 'sam-data')
-  const access = { dmPolicy: 'allowlist', allowFrom: [ids.owner], groups }
-  mkdirSync(stateDir)
-  mkdirSync(join(data, 'state'), { recursive: true })
-  if (locked) {
-    mkdirSync(lockDir)
-    writeFileSync(join(lockDir, 'access.json'), JSON.stringify({ ...access, ownerChatId: ids.owner }))
-    writeFileSync(join(lockDir, 'co-owners'), `${ids.coowner}\n`)
-  }
-  // Locked: the home copy lists no group — what wakes there comes from the host's list alone.
-  writeFileSync(join(stateDir, 'access.json'), JSON.stringify({ ...access, ...(locked ? { groups: {} } : {}), pending: {} }))
-  writeFileSync(join(data, 'config.json'), JSON.stringify({ user: { telegram_chat_id: ids.owner } }))
-  // These rights are already told (people-notice.ts has its own tests): no line into his DM here.
-  writeFileSync(join(stateDir, 'people-told.json'), JSON.stringify({ groups: Object.fromEntries(Object.entries(groups).map(([g, e]) => [g, mayGiveTasks(e as GroupGatePolicy)])) }))
-  const updatesFile = join(dir, 'updates.json')
-  const preload = join(dir, 'preload.ts')
-  const callsLog = join(dir, 'calls.log')
-  writeFileSync(callsLog, '')
-  writeFileSync(preload, preloadSource(lockDir, updatesFile, callsLog))
-  const notes: Note[] = []
-  const permissions: unknown[] = []
-  let stderr = ''
-  let child: ReturnType<typeof Bun.spawn> | null = null
-  const until = async (what: string, ok: () => boolean, ms = 20000) => {
-    const end = Date.now() + ms
-    while (!ok()) {
-      if (Date.now() > end) throw new Error(`timeout: ${what}; stderr: ${stderr.slice(-2000)}`)
-      await new Promise(r => setTimeout(r, 50))
-    }
-  }
-  const archived = (chat: number | string): any[] => {
-    const d = join(data, 'state', 'tg-archive', String(chat))
-    if (!existsSync(d)) return []
-    return readdirSync(d).filter(n => /^\d{4}-\d{2}\.jsonl$/.test(n))
-      .flatMap(n => readFileSync(join(d, n), 'utf8').split('\n').filter(Boolean).map(l => JSON.parse(l)))
-  }
-  return {
-    notes, permissions, archived, until, stateDir, data,
-    stderr: () => stderr,
-    calls: () => readFileSync(callsLog, 'utf8').split('\n').filter(Boolean),
-    feed(us: unknown[]) {
-      writeFileSync(updatesFile + '.tmp', JSON.stringify(us))
-      renameSync(updatesFile + '.tmp', updatesFile)
-    },
-    async start() {
-      const c = Bun.spawn(['bun', '--preload', preload, join(import.meta.dir, 'server.ts')], {
-        cwd: import.meta.dir,
-        env: { PATH: process.env.PATH ?? '/usr/bin:/bin', HOME: dir, TELEGRAM_STATE_DIR: stateDir, TELEGRAM_BOT_TOKEN: '1:test' },
-        stdin: 'pipe', stdout: 'pipe', stderr: 'pipe',
-      })
-      child = c
-      let ready = false
-      ;(async () => {
-        const dec = new TextDecoder()
-        let buf = ''
-        for await (const x of c.stdout as ReadableStream<Uint8Array>) {
-          buf += dec.decode(x, { stream: true })
-          let i: number
-          while ((i = buf.indexOf('\n')) >= 0) {
-            const line = buf.slice(0, i)
-            buf = buf.slice(i + 1)
-            try {
-              const m = JSON.parse(line)
-              if (m.id === 1) ready = true
-              if (m.method === 'notifications/claude/channel') notes.push(m.params)
-              if (m.method === 'notifications/claude/channel/permission') permissions.push(m.params)
-            } catch {}
-          }
-        }
-      })()
-      ;(async () => {
-        const dec = new TextDecoder()
-        for await (const x of c.stderr as ReadableStream<Uint8Array>) stderr += dec.decode(x, { stream: true })
-      })()
-      const init = { protocolVersion: '2024-11-05', capabilities: {}, clientInfo: { name: 't', version: '0' } }
-      c.stdin!.write(JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'initialize', params: init }) + '\n')
-      c.stdin!.write(JSON.stringify({ jsonrpc: '2.0', method: 'notifications/initialized' }) + '\n')
-      c.stdin!.flush?.()
-      await until('initialize', () => ready)
-    },
-    async stop() {
-      child?.kill()
-      await child?.exited
-      child = null
-    },
-    clean() { rmSync(dir, { recursive: true, force: true }) },
-  }
-}
 
 const groups: Record<string, unknown> = {
   ...Object.fromEntries(Object.entries(entries).map(([e, v]) => [String(chatOf[e]), v])),
@@ -262,8 +99,9 @@ for (const locked of [false, true]) {
     afterAll(async () => { await it.stop(); it.clean() })
 
     test('A1: every cell has its expected wake and mode', () => {
-      const got = new Map(it.notes.filter(n => n.meta.message_id).map(n => [n.meta.message_id, n]))
-      const mode = (id: number) => { const n = got.get(String(id)); return n ? n.meta.group_mode ?? 'woken without a mode' : null }
+      const idOf = (n: Note) => n.meta.message_id ?? /msg (\d+)/.exec(n.content)![1]
+      const got = new Map(it.notes.map(n => [idOf(n), n]))
+      const mode = (id: number) => { const n = got.get(String(id)); return n ? n.meta.event === 'topic' ? 'read' : n.meta.group_mode ?? 'woken without a mode' : null }
       const wrong = expected.filter(e => mode(e.id) !== (locked ? e.coowner : e.wake))
       expect(wrong.map(e => `${e.what}: ${mode(e.id)}`), it.stderr().slice(-1000)).toEqual([])
       const want = expected.filter(e => (locked ? e.coowner : e.wake) != null).length
@@ -310,7 +148,7 @@ describe('A2: a topic every 15 minutes, with a restart inside', () => {
     it.feed([inTopic(7), inTopic(7), inTopic(8)])
     await it.until('three archived', () => it.archived(TEAM).length === 3)
     await it.until('the wake of topic 8', () => topicWakes().length === 1)
-    expect(topicWakes()[0].content).toContain('a new message in subscribed topic 8')
+    expect(topicWakes()[0].content).toContain('a new message in topic 8 of group')
     await it.stop()
 
     await it.start()
@@ -330,7 +168,7 @@ describe('A2: a topic every 15 minutes, with a restart inside', () => {
     await it.start()
     await it.until('the packet wake', () => topicWakes().length === 2)
     const w = topicWakes()[1]
-    expect(w.content).toContain(`topic 7 of team group ${TEAM} since ${new Date(NOW_S * 1000).toISOString()}: 3,`)
+    expect(w.content).toContain(`topic 7 of group ${TEAM} since ${new Date(NOW_S * 1000).toISOString()}: 3,`)
     expect(w.content).not.toContain('СЕКРЕТ')
     expect(Object.keys(w.meta).sort()).toEqual(['event', 'ts'])
     await new Promise(r => setTimeout(r, 5500))

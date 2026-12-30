@@ -48,6 +48,7 @@ const start = () => createPeopleNotice({
   lang: () => 'ru',
   title: async () => { titles++; if (titleFails) throw titleFails; return 'Работа' },
   name: async (_c, u) => { onName?.(); if (!NAMES[u]) throw new Error('user not found'); return NAMES[u] },
+  topicName: (_c, topic) => (topic === '7' ? 'Закупки' : undefined),
   send: async (to, text) => { attempts++; onSend?.(); if (sendFails) throw sendFails; sent.push([to, text]) },
   log: l => logs.push(l),
   now: () => time,
@@ -93,6 +94,57 @@ describe('when a line goes out', () => {
     groups = { '-1': { team: true, people: 'all' }, '-2': { team: true, people: ['5'] } }
     await p.tick()
     expect(sent.map(s => s[1]).sort()).toEqual([ALL, some('Анна')].sort())
+  })
+})
+
+describe('a topic with a list of its own (spec 2026-12-30-groups-topics A5)', () => {
+  const inTopic = (who: string, topic = 'Закупки') => `Тема «${topic}» в группе «Работа»: задания теперь дают ${who}. Это не ты? Напиши мне`
+  const and = (who: string) => inTopic(`и другие: ${who}`)
+  type State = [people: unknown, topics?: Record<string, unknown>, more?: Record<string, unknown>]
+  async function steps(states: State[]): Promise<string[][]> {
+    const out: string[][] = []
+    for (const [people, topics, more] of states) {
+      const from = sent.length
+      groups = { [G]: { ...team(people)[G], ...(topics ? { topics } : {}), ...more } }
+      await start().tick() // a restart before every step: what is known is in the file
+      out.push(sent.slice(from).map(([, t]) => t))
+    }
+    return out
+  }
+  test('as the group → no line; one more, then all → one line each; taking away → none', async () => {
+    expect(await steps([
+      [['5']], [['5'], { '7': { people: ['5'] } }], [['5'], { '7': { people: ['5', '6'] } }], [['5'], { '7': { people: 'all' } }],
+      [['5'], { '7': { people: [] } }], [['5'], { '7': { people: ['6'] } }],
+    ])).toEqual([[some('Анна')], [], [and('Пётр')], [inTopic('все')], [], [and('Пётр')]])
+  })
+  test('a list that comes back into force is told: writing in the topic, writing in the group', async () => {
+    const own = { people: ['5'] }
+    expect(await steps([
+      [undefined], [undefined, { '7': own }], [undefined, { '7': { ...own, postPolicy: 'gated' } }], [undefined, { '7': own }],
+    ])).toEqual([[], [and('Анна')], [], [and('Анна')]])
+    expect(await steps([[['6']], [['6'], undefined, { postPolicy: 'gated' }], [['6']]])).toEqual([[some('Пётр')], [], [some('Пётр')]])
+  })
+  test('«all» came to the topic from the group: a topic that writes in a read-only group; «as in the group» again', async () => {
+    const gated = { postPolicy: 'gated' }
+    expect(await steps([
+      ['all', undefined, gated], ['all', { '7': { postPolicy: 'open' } }, gated], ['all', { '7': { postPolicy: 'open', people: [] } }],
+    ])).toEqual([[], [inTopic('все')], [ALL]])
+    expect(await steps([['all', undefined]])).toEqual([[inTopic('все')]])
+  })
+  test('the line of the group covers the topics that follow it; a topic without a name gets its number', async () => {
+    expect(await steps([[undefined, { '7': { requireMention: false } }], [['5'], { '7': { requireMention: false } }]])).toEqual([[], [some('Анна')]])
+    expect(await steps([[['5'], { '8': { people: 'all' } }]])).toEqual([[inTopic('все', '№8')]])
+  })
+  test('a refused line about a topic is sent later, after a restart too, with the topic in it', async () => {
+    sendFails = Object.assign(new Error('no'), { name: 'GrammyError', error_code: 400 })
+    await steps([[undefined, { '7': { people: ['5'] } }]])
+    sendFails = undefined
+    await start().tick()
+    expect(sent.map(s => s[1])).toEqual([and('Анна')])
+  })
+  test('three languages', () => {
+    expect(noticeText('en', 'Work', 'all', 0, 'Buying')).toBe('Topic “Buying” in group “Work”: everyone can give me tasks now. Not you? Message me')
+    expect(noticeText('id', 'Kerja', ['Ana'], 1, 'Beli')).toBe('Topik “Beli” di grup “Kerja”: yang sekarang juga bisa memberi saya tugas: Ana. Bukan Anda yang mengubahnya? Tulis ke saya')
   })
 })
 

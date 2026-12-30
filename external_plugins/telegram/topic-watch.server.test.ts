@@ -274,13 +274,14 @@ describe('topic watch — the real server (spec AC-1..AC-6)', () => {
         msg(205, TEAM, member, { text: 'в General' }, null), // AC-3: General
         msg(206, PLAIN, member, { text: 'не командная' }), // AC-3: a non-team configured group, same topic number
         msg(207, TEAM, owner, at(' сделай')), // AC-4: his own @ → the team wake only
-        msg(208, TEAM, owner, { text: 'просто пишу' }), // AC-4: his own non-@ → a topic wake
+        msg(208, TEAM, owner, { text: 'просто пишу' }), // his own non-@ → his own words, no topic wake
         msg(209, TEAM, member, { dice: { emoji: '🎲', value: 3 } }), // a fallback kind (archive-only path) → a topic wake
       ], [[TEAM, 201], [TEAM, 202], [TEAM, 203], [TEAM, 204], [TEAM, 205], [PLAIN, 206], [TEAM, 207], [TEAM, 208], [TEAM, 209]])
     }, 30000)
 
-    test('AC-1/2/4: exactly one topic wake each for 201 (member), 202 (other bot), 208 (his non-@), 209 (dice)', () => {
-      expect(topicWakes().map(msgIdOf).sort(), stderr.slice(-2000)).toEqual([201, 202, 208, 209])
+    test('AC-1/2: exactly one topic wake each for 201 (member), 202 (other bot), 209 (dice); 208 (his non-@) is his own words now (2026-12-30-groups-topics R4)', () => {
+      expect(topicWakes().map(msgIdOf).sort(), stderr.slice(-2000)).toEqual([201, 202, 209])
+      expect(notifications.filter(n => n.meta.message_id === '208').map(n => [n.meta.group_mode, n.meta.no_mention])).toEqual([['team', '1']])
     })
 
     test('AC-1: meta keys exactly event + ts, event "topic", ts = the message time', () => {

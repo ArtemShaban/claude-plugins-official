@@ -2,7 +2,9 @@ import { afterEach, beforeEach, describe, expect, test } from 'bun:test'
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'fs'
 import { tmpdir } from 'os'
 import { join } from 'path'
-import { createTopicPackets, PACKET_MS, type TopicPacket } from './topic-packets'
+import { createTopicPackets, type TopicPacket } from './topic-packets'
+
+const PACKET_MS = 15 * 60_000
 
 const CHAT = '-1001'
 let dir: string
@@ -19,7 +21,7 @@ const make = () => createTopicPackets({
   log: l => { logs.push(l) },
   now: () => t,
 })
-const m = (msgId: number, topic = 7) => ({ chat: CHAT, topic, msgId, ts: `2026-12-25T09:00:0${msgId % 10}.000Z` })
+const m = (msgId: number, topic: number | undefined = 7, own = true, minutes: 15 | 30 = 15) => ({ chat: CHAT, topic, own, minutes, msgId, ts: `2026-12-25T09:00:0${msgId % 10}.000Z` })
 
 beforeEach(() => {
   dir = mkdtempSync(join(tmpdir(), 'tg-packets-'))
@@ -75,6 +77,26 @@ describe('topic packets', () => {
     await p.tick()
     expect(sent).toEqual([])
     expect(JSON.parse(readFileSync(file, 'utf8')).packets).toEqual([])
+  })
+
+  test('30 minutes: nothing at 15, one wake at 30; beside it a packet of 15', async () => {
+    const p = make(); p.add(m(1, 7, true, 30)); p.add(m(2, 8))
+    t += PACKET_MS; await p.tick()
+    expect(sent.map(s => s.topic)).toEqual([8])
+    t += PACKET_MS - 1; await p.tick()
+    expect(sent.length).toBe(1)
+    t += 1; await p.tick()
+    expect(sent.map(s => s.topic)).toEqual([8, 7])
+  })
+
+  test('topics that follow the group share its packet, which names each place once; a restart and a failed wake keep them', async () => {
+    const a = make(); a.add(m(1, 7, false)); a.add(m(2, 8, false)); a.add(m(3, 7, false)); a.add(m(4, 9))
+    const b = make(); b.add({ ...m(5, undefined, false), topic: undefined })
+    t += PACKET_MS; fail = true
+    await b.tick()
+    b.add(m(6, 10, false))
+    fail = false; await b.tick()
+    expect(sent.map(s => [s.topic, s.topics, s.count, s.last])).toEqual([[undefined, [7, 8, null, 10], 5, 6], [9, undefined, 1, 4]])
   })
 
   test('a broken file → one log line, a clean start', async () => {

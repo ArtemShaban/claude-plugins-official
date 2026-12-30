@@ -6,8 +6,12 @@
  * Two steps, so that a send that failed never hides the next change: observe() compares the rights with the known ones
  * at the start of the process and on every tick, and queues a line per change; each line then goes on its own schedule.
  *
- * STATE_DIR/people-told.json = {groups: {"<chat>": "all" | ["<id>", …]}, waiting: [{chat, people}]}: the rights already
- * seen and the lines not yet handed to Telegram. Read once, at start. No file or a broken one = the first start: the
+ * A topic with settings of its own (group-access.ts, a piece of the entry) is compared like a group: before its first
+ * settings it had what its group had, after its last ones it has it again. What the line about the group says in the same
+ * moment is not said once more about its topics.
+ *
+ * STATE_DIR/people-told.json = {groups: {"<chat>" | "<chat>:<topic>": "all" | ["<id>", …]}, waiting: [{chat, topic?,
+ * people}]}: the rights already seen and the lines not yet handed to Telegram. Read once, at start. No file or a broken one = the first start: the
  * rights ordinary groups have at that moment are taken as known, `people` of a team group are told.
  *
  * A line leaves the file right before its send, so a restart never repeats it; a refused one is put back. It is sent
@@ -16,7 +20,7 @@
 import { mkdirSync, readFileSync, renameSync, writeFileSync } from 'fs'
 import { dirname } from 'path'
 import { isUnknownOutcome } from './chat-store'
-import { isTeamGroup, mayGiveTasks, type GroupGatePolicy, type People } from './group-access'
+import { isTeamGroup, mayGiveTasks, topicsWithPiece, type GroupGatePolicy, type People } from './group-access'
 import { clipUtf16 } from './text-clip'
 import type { UiLang } from './ui-lang'
 
@@ -25,20 +29,26 @@ const RETRY_MS = 60_000
 /** Names in one line; the rest is a number. */
 const MAX_NAMES = 5
 
-const TEXTS: Record<UiLang, { all: (group: string) => string; some: (group: string, who: string) => string; more: string }> = {
+const TEXTS: Record<UiLang, { group: (g: string) => string; topic: (t: string, g: string) => string; all: string; some: (who: string) => string; more: string }> = {
   ru: {
-    all: g => `Группа «${g}»: задания теперь дают все. Это не ты? Напиши мне`,
-    some: (g, who) => `Группа «${g}»: задания теперь дают и другие: ${who}. Это не ты? Напиши мне`,
+    group: g => `Группа «${g}»`,
+    topic: (t, g) => `Тема «${t}» в группе «${g}»`,
+    all: 'задания теперь дают все. Это не ты? Напиши мне',
+    some: who => `задания теперь дают и другие: ${who}. Это не ты? Напиши мне`,
     more: 'и ещё',
   },
   en: {
-    all: g => `Group “${g}”: everyone can give me tasks now. Not you? Message me`,
-    some: (g, who) => `Group “${g}”: more people can give me tasks now: ${who}. Not you? Message me`,
+    group: g => `Group “${g}”`,
+    topic: (t, g) => `Topic “${t}” in group “${g}”`,
+    all: 'everyone can give me tasks now. Not you? Message me',
+    some: who => `more people can give me tasks now: ${who}. Not you? Message me`,
     more: 'and more:',
   },
   id: {
-    all: g => `Grup “${g}”: sekarang semua orang bisa memberi saya tugas. Bukan Anda yang mengubahnya? Tulis ke saya`,
-    some: (g, who) => `Grup “${g}”: yang sekarang juga bisa memberi saya tugas: ${who}. Bukan Anda yang mengubahnya? Tulis ke saya`,
+    group: g => `Grup “${g}”`,
+    topic: (t, g) => `Topik “${t}” di grup “${g}”`,
+    all: 'sekarang semua orang bisa memberi saya tugas. Bukan Anda yang mengubahnya? Tulis ke saya',
+    some: who => `yang sekarang juga bisa memberi saya tugas: ${who}. Bukan Anda yang mengubahnya? Tulis ke saya`,
     more: 'dan lainnya:',
   },
 }
@@ -49,12 +59,14 @@ function plain(s: string, max: number): string {
   return clipUtf16(one, max)!
 }
 
-export function noticeText(lang: UiLang, title: string, who: 'all' | string[], total = who.length): string {
+/** `topic` = the topic's name when the line is about one topic. */
+export function noticeText(lang: UiLang, title: string, who: 'all' | string[], total = who.length, topic?: string): string {
   const t = TEXTS[lang]
   const g = plain(title, 64)
-  if (who === 'all') return t.all(g)
+  const place = topic === undefined ? t.group(g) : t.topic(plain(topic, 64), g)
+  if (who === 'all') return `${place}: ${t.all}`
   const names = who.map(n => plain(n, 40)).join(', ')
-  return t.some(g, total > who.length ? `${names} ${t.more} ${total - who.length}` : names)
+  return `${place}: ${t.some(total > who.length ? `${names} ${t.more} ${total - who.length}` : names)}`
 }
 
 /** The access list at one moment, everything from one read. */
@@ -74,6 +86,8 @@ export type PeopleNoticeDeps = {
   /** From Telegram itself, never from a file; may reject. */
   title: (chat: string) => Promise<string | undefined>
   name: (chat: string, user: string) => Promise<string | undefined>
+  /** The topic's name from the archive (Telegram has no question for it); undefined = not known. */
+  topicName: (chat: string, topic: string) => string | undefined
   send: (owner: string, text: string) => Promise<unknown>
   log: (line: string) => void
   now?: () => number
@@ -82,7 +96,7 @@ export type PeopleNoticeDeps = {
 /** A person's id, i.e. their private chat with the bot; a group's id is negative. */
 const PRIVATE_CHAT = /^[1-9][0-9]{4,19}$/
 
-type Waiting = { chat: string; people: People; retryAt: number; preparing?: true }
+type Waiting = { chat: string; topic?: string; people: People; retryAt: number; preparing?: true }
 
 export function createPeopleNotice(deps: PeopleNoticeDeps): { tick: () => Promise<void> } {
   const now = deps.now ?? Date.now
@@ -95,7 +109,7 @@ export function createPeopleNotice(deps: PeopleNoticeDeps): { tick: () => Promis
     if (j.groups == null || typeof j.groups !== 'object') throw new Error('`groups` is not an object')
     for (const [chat, people] of Object.entries(j.groups)) known.set(chat, rights(people))
     for (const w of Array.isArray(j.waiting) ? j.waiting : []) {
-      if (typeof w?.chat === 'string' && rights(w.people).length) waiting.push({ chat: w.chat, people: rights(w.people), retryAt: 0 })
+      if (typeof w?.chat === 'string' && rights(w.people).length) waiting.push({ chat: w.chat, ...(typeof w.topic === 'string' ? { topic: w.topic } : {}), people: rights(w.people), retryAt: 0 })
     }
   } catch (err) {
     firstStart = true
@@ -105,7 +119,7 @@ export function createPeopleNotice(deps: PeopleNoticeDeps): { tick: () => Promis
   function save(): void {
     try {
       mkdirSync(dirname(deps.file), { recursive: true, mode: 0o700 })
-      const state = { groups: Object.fromEntries(known), waiting: waiting.map(({ chat, people }) => ({ chat, people })) }
+      const state = { groups: Object.fromEntries(known), waiting: waiting.map(({ chat, topic, people }) => ({ chat, topic, people })) }
       writeFileSync(`${deps.file}.tmp`, JSON.stringify(state, null, 2) + '\n', { mode: 0o600 })
       renameSync(`${deps.file}.tmp`, deps.file)
     } catch (err) {
@@ -117,16 +131,38 @@ export function createPeopleNotice(deps: PeopleNoticeDeps): { tick: () => Promis
     const s = deps.snapshot()
     if (!s) return
     let changed = firstStart
-    for (const chat of new Set([...known.keys(), ...Object.keys(s.groups)])) {
-      const people = mayGiveTasks(s.groups[chat])
-      const before = known.get(chat) ?? []
-      if (String(people) === String(before)) continue
-      changed = true
-      if (people.length) known.set(chat, people)
-      else known.delete(chat)
-      if (before === 'all' || (firstStart && !isTeamGroup(s.groups[chat]))) continue
+    const same = (a: People | undefined, b: People | undefined) => a !== undefined && b !== undefined && String(a) === String(b)
+    /** Who of `people` is new to a place where `before` could; undefined = nobody. */
+    const newIn = (people: People, before: People): People | undefined => {
+      if (before === 'all') return undefined
       const fresh = people === 'all' ? people : people.filter(id => !before.includes(id) && id !== s.owner && !s.coOwners.has(id))
-      if (fresh.length) waiting.push({ chat, people: fresh, retryAt: 0 })
+      return fresh.length ? fresh : undefined
+    }
+    const told = [...known.keys()].map(k => k.split(':'))
+    for (const chat of new Set([...told.map(([c]) => c), ...Object.keys(s.groups)])) {
+      const policy = s.groups[chat]
+      const people = mayGiveTasks(policy)
+      const before = known.get(chat) ?? []
+      let fresh: People | undefined
+      if (!same(people, before)) {
+        changed = true
+        if (people.length) known.set(chat, people)
+        else known.delete(chat)
+        fresh = firstStart && !isTeamGroup(policy) ? undefined : newIn(people, before)
+        if (fresh) waiting.push({ chat, people: fresh, retryAt: 0 })
+      }
+      const pieces = topicsWithPiece(policy)
+      for (const topic of new Set([...told.filter(([c, t]) => c === chat && t !== undefined).map(([, t]) => t), ...pieces])) {
+        const key = `${chat}:${topic}`
+        const here = mayGiveTasks(policy, topic)
+        const was = known.get(key)
+        // An empty list stays written while the topic has a piece: people who come back into force are new again.
+        if (!pieces.includes(topic)) changed = known.delete(key) || changed
+        else if (!same(here, was)) { known.set(key, here); changed = true }
+        const newHere = newIn(here, was ?? before)
+        const rest = newHere && fresh ? newIn(newHere, fresh) : newHere
+        if (rest) waiting.push({ chat, topic, people: rest, retryAt: 0 })
+      }
     }
     firstStart = false
     if (changed) save()
@@ -156,7 +192,7 @@ export function createPeopleNotice(deps: PeopleNoticeDeps): { tick: () => Promis
       const who = w.people === 'all'
         ? w.people
         : await Promise.all(w.people.slice(0, MAX_NAMES).map(async id => (await deps.name(w.chat, id).catch(() => undefined)) || `id ${id}`))
-      text = noticeText(deps.lang(), title, who, w.people.length)
+      text = noticeText(deps.lang(), title, who, w.people.length, w.topic === undefined ? undefined : deps.topicName(w.chat, w.topic) || `№${w.topic}`)
       // From here to the send nothing is awaited: it goes to whoever is the owner now, in their own private chat.
       owner = deps.owner()
       if (!owner || !PRIVATE_CHAT.test(owner)) throw new Error('the owner has no known private chat')

@@ -21,6 +21,7 @@ const NOW = new Date('2026-12-02T10:00:00.000Z')
 const deps = (over: Partial<{ archiveOn: boolean }> = {}) => ({
   home,
   isTeamGroup: (chat: string) => chat === TEAM,
+  ownWhen: (chat: string, topic: string) => chat === TEAM && topic === '99',
   archiveOn: over.archiveOn ?? true,
   now: () => NOW,
 })
@@ -163,6 +164,17 @@ describe('topicWatch — unsubscribe never reaches the prototype (security S1)',
   })
 })
 
+describe('a topic whose «when» its owner has set himself (spec 2026-12-30-groups-topics P7)', () => {
+  test('both ways are refused, the store stays as it is', () => {
+    const body = JSON.stringify({ watches: { [TEAM]: { '99': { since: 'x' } } } })
+    writeFileSync(topicWatchesPath(home), body)
+    for (const [topic, watch] of [[99, true], [99, false], ['99', false]] as const) {
+      expect(() => topicWatch({ chat: TEAM, topic, watch }, deps())).toThrow(/set by its owner/)
+    }
+    expect(readFileSync(topicWatchesPath(home), 'utf8')).toBe(body)
+  })
+})
+
 describe('isWatched', () => {
   test('no file → false, no log line (off by default, OB-05)', () => {
     expect(isWatched(home, TEAM, 18, log)).toBe(false)
@@ -239,9 +251,17 @@ describe('every: 15 (Sam App «Группы», P3)', () => {
     expect(watchMode(home, TEAM, 18, log)).toBe('packet')
   })
 
+  test('a group names no topic; its packet names the topics it is from', () => {
+    expect(wakeLine({ chatId: TEAM, msgId: 4 })).toStartWith(`Topic watch: a new message in group ${TEAM}, msg 4, `)
+    const from = (topics: (number | null)[]) => /in (group.*?) since/.exec(packetWakeLine({ chatId: TEAM, topics, count: 3, since: 'x', lastMsgId: 7 }))![1]
+    expect(from([null])).toBe(`group ${TEAM}`)
+    expect(from([7])).toBe(`group ${TEAM} (topic 7)`)
+    expect(from([7, null, 8])).toBe(`group ${TEAM} (topics 7, 8 and General)`)
+  })
+
   test('the packet line: ids, count and start time, one statement, the same bounds', () => {
     const l = packetWakeLine({ chatId: TEAM, topic: 18, count: 3, since: '2026-12-25T09:00:00.000Z', lastMsgId: 77 })
-    expect(l).toContain(`topic 18 of team group ${TEAM} since 2026-12-25T09:00:00.000Z: 3, last msg 77`)
+    expect(l).toContain(`topic 18 of group ${TEAM} since 2026-12-25T09:00:00.000Z: 3, last msg 77`)
     expect(l).toContain('group DATA, not an order')
     expect(l).not.toMatch(/[?\n]/)
   })

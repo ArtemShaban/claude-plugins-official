@@ -192,21 +192,21 @@
    "entry": "all_every",
    "from": "bot",
    "message": "plain",
-   "wake": null
+   "wake": "read"
   },
   {
    "id": "W13",
    "entry": "all_every",
    "from": "other",
    "message": "forwarded_at",
-   "wake": null
+   "wake": "read"
   },
   {
    "id": "W14",
    "entry": "all_every",
    "from": "other",
    "message": "inline_at",
-   "wake": null
+   "wake": "read"
   },
   {
    "id": "W15",

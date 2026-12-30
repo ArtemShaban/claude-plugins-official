@@ -114,7 +114,7 @@ describe('checkOutboundAllowed (post-gating)', () => {
     expect(result.allowed).toBe(false)
     if (!result.allowed) {
       expect(result.reason).toContain('read-only')
-      expect(result.reason).toContain('/telegram:access')
+      expect(result.reason).toContain("the owner's private chat")
     }
   })
 

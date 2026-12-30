@@ -1,16 +1,20 @@
 /**
- * Topic watch every 15 minutes (Sam App «Группы», sam-data dev/analysis/2026-12-25-samapp-groups-architect.md P3).
- * A subscription with `every: 15` (topic-watch.ts) opens a packet at its first message; 15 minutes later ONE wake names
- * the count and the start time. Open packets live in STATE_DIR/topic-packets.json, so a restart loses nothing: an
- * overdue packet goes out on the first tick. A packet whose subscription is gone by then is dropped (the messages are
- * in the archive). Ids and times only — never a byte of a message.
+ * Reading every 15 or 30 minutes (Sam App «Группы», sam-data dev/analysis/2026-12-25-samapp-groups-architect.md P3 and
+ * 2026-12-30-groups-topics-spec.md P2). The first message of a place read so (group-access.ts readingOf) opens a packet;
+ * 15 or 30 minutes later ONE wake names the count and the start time. A topic with its own «when» has its own packet;
+ * the group and every topic that follows it share one, which lists those topics. Open packets live in
+ * STATE_DIR/topic-packets.json, so a restart loses nothing: an overdue packet goes out on the first tick. A packet whose
+ * place is no longer read by itself is dropped (the messages are in the archive). Ids and times only — never a byte of a message.
  */
 import { mkdirSync, readFileSync, renameSync, writeFileSync } from 'fs'
 import { dirname } from 'path'
 
 export type TopicPacket = {
   chat: string
-  topic: number
+  /** The topic whose own packet it is; absent = the group's. */
+  topic?: number
+  /** The group's packet: where its messages are, each place once; null = in no topic. */
+  topics?: (number | null)[]
   count: number
   /** Time of the first message, ISO. */
   since: string
@@ -20,25 +24,30 @@ export type TopicPacket = {
   last: number
 }
 
-export const PACKET_MS = 15 * 60 * 1000
-
 export type PacketDeps = {
   file: string
-  /** Read at the moment of the wake: is the topic still subscribed in a team group? */
-  watched: (chat: string, topic: number) => boolean
+  /** Asked at the moment of the wake: is the place still read by itself? */
+  watched: (chat: string, topic: number | undefined) => boolean
   notify: (p: TopicPacket) => Promise<unknown>
   log: (line: string) => void
   now?: () => number
 }
 
 function isPacket(p: any): p is TopicPacket {
-  return p != null && typeof p.chat === 'string' && Number.isInteger(p.topic) && Number.isInteger(p.count) &&
+  const place = p?.topic === undefined
+    ? Array.isArray(p?.topics) && p.topics.every((t: unknown) => t === null || Number.isInteger(t))
+    : Number.isInteger(p.topic)
+  return place && typeof p.chat === 'string' && Number.isInteger(p.count) &&
     typeof p.since === 'string' && Number.isFinite(p.due) && Number.isInteger(p.last)
 }
 
 export function createTopicPackets(deps: PacketDeps) {
   const now = deps.now ?? Date.now
-  const key = (chat: string, topic: number) => `${chat}:${topic}`
+  const key = (chat: string, topic: number | undefined) => `${chat}:${topic ?? ''}`
+  const both = (a: TopicPacket, b: TopicPacket): TopicPacket => ({
+    ...a, count: a.count + b.count, last: b.last,
+    ...(a.topics ? { topics: [...new Set([...a.topics, ...(b.topics ?? [])])] } : {}),
+  })
   const open = new Map<string, TopicPacket>()
   try {
     const list = (JSON.parse(readFileSync(deps.file, 'utf8')) as { packets?: unknown }).packets
@@ -59,13 +68,13 @@ export function createTopicPackets(deps: PacketDeps) {
   }
 
   return {
-    /** One archived message of a topic subscribed with `every: 15`. */
-    add(m: { chat: string; topic: number; msgId: number; ts: string }): void {
-      const k = key(m.chat, m.topic)
+    /** One archived message. `own` = its topic has its own «when», so its own packet. */
+    add(m: { chat: string; topic: number | undefined; own: boolean; minutes: 15 | 30; msgId: number; ts: string }): void {
+      const place: Pick<TopicPacket, 'topic' | 'topics'> = m.own ? { topic: m.topic } : { topics: [m.topic ?? null] }
+      const one: TopicPacket = { chat: m.chat, ...place, count: 1, since: m.ts, due: now() + m.minutes * 60_000, last: m.msgId }
+      const k = key(m.chat, one.topic)
       const p = open.get(k)
-      open.set(k, p
-        ? { ...p, count: p.count + 1, last: m.msgId }
-        : { chat: m.chat, topic: m.topic, count: 1, since: m.ts, due: now() + PACKET_MS, last: m.msgId })
+      open.set(k, p ? both(p, one) : one)
       save()
     },
     /** Send every due packet. A failed wake stays open, with what came meanwhile, and goes out on the next tick. */
@@ -79,7 +88,7 @@ export function createTopicPackets(deps: PacketDeps) {
           } catch (err) {
             deps.log(`telegram channel: topic packet wake not delivered, will be tried again: ${err}`)
             const later = open.get(k)
-            open.set(k, later ? { ...p, count: p.count + later.count, last: later.last } : p)
+            open.set(k, later ? both(p, later) : p)
           }
         }
         save()

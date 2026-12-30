@@ -1,8 +1,11 @@
 /**
  * The groups the bot is in (Sam App «Группы», sam-data dev/analysis/2026-12-25-samapp-groups-architect.md P2):
- * STATE_DIR/groups-seen.json = {groups: {"<chat>": SeenChat}}, 50 at most, atomic replace. Data for the screen and for
- * core tools/store_completeness.py (`sees_all`), NEVER a permission: nothing in this plugin reads it to decide
- * anything. Sources: `my_chat_member`, any group message, one getChatMember per group whose `sees_all` is unknown,
+ * STATE_DIR/groups-seen.json = {topics_obeyed: true, groups: {"<chat>": SeenChat}}, 50 at most, atomic replace. Data for
+ * the screen and for core tools/store_completeness.py (`sees_all`), NEVER a permission: nothing in this plugin reads it
+ * to decide anything. `topics_obeyed` is the one thing core decides by (sam-data
+ * dev/analysis/2026-12-30-groups-topics-spec.md P8): this plugin obeys the settings of a topic (group-access.ts
+ * placeInForce). An older plugin writes the file without it, and core then lets nobody change a group. It is written
+ * when the bot starts polling and with every write. Sources: `my_chat_member`, any group message, one getChatMember per group whose `sees_all` is unknown,
  * and one getChat per group of the access list that has no name here (D-1565: a quiet group never sends an update).
  *
  * `added_by` / `added_at` / `admin` are absent when unknown (the group was first seen by a message, e.g. before this
@@ -144,6 +147,8 @@ function isRefusal(err: unknown): boolean {
 export type GroupsSeen = {
   /** One update of Telegram. */
   (u: SeenUpdate): void
+  /** This process has begun to obey the groups: write the mark now, not with the next change. */
+  mark: () => void
   /** Ask Telegram how those of `chats` (the groups of the access list) are called that have no name here. */
   nameGroups: (chats: string[]) => void
 }
@@ -158,7 +163,7 @@ export function createGroupsSeen(file: string, log: (line: string) => void, bot?
   const asked = new Set<string>()
   const write = (next: SeenChats) => {
     mkdirSync(dirname(file), { recursive: true, mode: 0o700 })
-    writeFileSync(`${file}.tmp`, JSON.stringify({ groups: next }, null, 2) + '\n', { mode: 0o600 })
+    writeFileSync(`${file}.tmp`, JSON.stringify({ topics_obeyed: true, groups: next }, null, 2) + '\n', { mode: 0o600 })
     renameSync(`${file}.tmp`, file)
     map = next
   }
@@ -211,5 +216,13 @@ export function createGroupsSeen(file: string, log: (line: string) => void, bot?
       void askName(id)
     }
   }
-  return Object.assign(note, { nameGroups })
+  const mark = () => {
+    try {
+      map ??= load(file, log)
+      write(map)
+    } catch (err) {
+      log(`telegram channel: groups-seen.json not written: ${err}`)
+    }
+  }
+  return Object.assign(note, { mark, nameGroups })
 }
