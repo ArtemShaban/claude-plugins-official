@@ -5,7 +5,7 @@
  *   bun first-talk.replay.ts <core>/.claude/skills/user-onboarding [en|ru|id] [--json]
  *
  * Two walks per language: (1) every question asked — trip, two ticks, the WhatsApp task; (2) everything skipped.
- * `--v6` plays first-talk-v6.json instead, as an owner its `only_for` names: the seven walks of V6 below.
+ * `--v6` plays first-talk-v6.json instead, as an owner its `only_for` names: the walks of V6 below.
  */
 import { existsSync, readFileSync, readdirSync, rmSync } from 'fs'
 import { join } from 'path'
@@ -56,13 +56,14 @@ const V6: Record<string, Record<string, string[]>> = (() => {
   const cards = (yes: number[]) => Object.fromEntries([1, 2, 3, 4, 5, 6].map(n => [`ask${n}`, [yes.includes(n) ? 'yes' : 'no']]))
   const nothing = { ...start, S5: ['work', 'next'], work: ['skip'], eat: ['skip'], home: ['skip'], fun: ['skip'] }
   return {
-    'a story by voice': { ...start, S5: ['work', 'home', 'next'], work: ['say:bikes'], eat: ['tell'], listen: ['voice:reports every Monday'], home: ['yes'], fun: ['surf'], surf: ['yes'], S4: ['location'], S4b: ['month'] },
+    'a story by voice': { ...start, S5: ['work', 'home', 'next'], work: ['say:bikes'], eat: ['tell'], listen: ['voice:reports every Monday'], home: ['yes'], fun: ['surf'], surf: ['yes'], S4: ['say:Canggu'], S4b: ['say:here till Friday'] },
     'a story on S5': { ...start, S5: ['work', 'say:I build a house'], home: ['other', 'say:I need to buy food every day'], fun: ['sport'], sport: ['yes'], ...place },
     'I do not know, three yes': { ...start, S5: ['work', 'next'], work: ['skip'], eat: ['dunno'], ...cards([1, 3, 5]), most: ['reports'], home: ['sometimes'], fun: ['travel'], travel: ['yes'], ...place },
     'I do not know, no yes': { ...start, S5: ['work', 'next'], work: ['skip'], eat: ['dunno'], ...cards([]), none: ['say:queues'], home: ['no'], fun: ['cook'], cook: ['yes'], ...place },
     'everything skipped, lives here': { ...nothing, ...place, S6: ['skip'] },
-    'everything skipped, on a trip': { ...nothing, S4: ['location'], S4b: ['week'], S6t: ['ticket'] },
+    'everything skipped, on a trip': { ...nothing, S4: ['location'], S4b: ['trip'], S6t: ['ticket'] },
     'neither work nor projects': { ...start, S5: ['home', 'next'], eat: ['tell'], listen: ['say:cleaning'], home: ['no'], fun: ['say:chess'], ...place },
+    'the place skipped': { ...nothing, S4: ['skip'] },
   }
 })()
 
