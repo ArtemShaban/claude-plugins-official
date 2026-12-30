@@ -36,14 +36,10 @@ async function walk(lang: string, answers: Record<string, string[]>): Promise<{ 
     if (!w.talk.active()) throw new Error(`the script is off: ${w.errors.join('')}`)
     w.talk.begin()
     await until(() => w.last()?.rows != null)
-    await until(() => tg.seen[0].picture != null) // it joins the greeting a moment later
     // Each screen is copied before the answer marks it.
     const copy: Seen[] = []
     const take = () => { for (const m of tg.seen.slice(copy.length)) copy.push(structuredClone(m)) }
     await answerUntil(w, answers, 'done', async () => {
-      const picture = data?.screens[w.state().step]?.picture
-      // The question, not `last()`: after «other» the last message is the one that waits for typing, it has no picture.
-      if (picture && files[picture[lang as 'en']]) await until(() => tg.seen.findLast(m => m.rows)!.picture != null)
       take()
     })
     take()

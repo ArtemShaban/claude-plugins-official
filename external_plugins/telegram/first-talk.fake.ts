@@ -62,6 +62,17 @@ export function fakeTelegram(firstName: string | undefined = 'Maya') {
     seen.push(row)
     return { message_id: row.id }
   }
+  /** One message: the picture, the words as its caption, the buttons. */
+  const withPicture = async (method: string, type: string, file: any, o: any, signal?: AbortSignal) => {
+    calls.push(method)
+    if (!f.allowed) throw f.refuse()
+    const name = String(file.filename ?? 'picture')
+    f.media.push({ type, file: name })
+    await lands(method, signal)
+    const err = f.failPhotos.shift()
+    if (err) throw err
+    return put(o.caption, { ...o, entities: o.caption_entities }, name)
+  }
   f.api = {
     sendChatAction: async () => {
       calls.push('sendChatAction')
@@ -76,23 +87,8 @@ export function fakeTelegram(firstName: string | undefined = 'Maya') {
       await lands('sendMessage')
       return put(text, o)
     },
-    // The message becomes what this call says, buttons included, at the moment it lands.
-    editMessageMedia: async (_c: string, id: number, media: any, o: any, signal?: AbortSignal) => {
-      calls.push('editMessageMedia')
-      f.media.push({ type: media.type, file: String(media.media.filename ?? 'picture') })
-      await lands('editMessageMedia', signal)
-      const err = f.failPhotos.shift()
-      if (err) throw err
-      const m = seen.find(x => x.id === id)!
-      m.text = media.caption
-      m.picture = String(media.media.filename ?? 'picture')
-      // The caption's own bold: lost there, lost on screen.
-      if (m.bolds) m.bolds = (media.caption_entities ?? []).map((x: any) => media.caption.slice(x.offset, x.offset + x.length))
-      const rows = o?.reply_markup?.inline_keyboard
-      if (rows) m.rows = rows.map((r: any[]) => r.map(b => ({ text: b.text, data: b.callback_data })))
-      else delete m.rows
-      return true
-    },
+    sendAnimation: (_c: string, file: any, o: any, signal?: AbortSignal) => withPicture('sendAnimation', 'animation', file, o, signal),
+    sendPhoto: (_c: string, file: any, o: any, signal?: AbortSignal) => withPicture('sendPhoto', 'photo', file, o, signal),
     setMyCommands: async (list: unknown) => {
       calls.push('setMyCommands')
       if (f.failCommands.set) throw f.failCommands.set

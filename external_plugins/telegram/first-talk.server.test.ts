@@ -62,7 +62,12 @@ const fake = async (url: any, init?: any) => {
   const u = String(url), method = u.split('/').pop()!
   if (u.includes('/file/bot')) return new Response('BYTES')
   let p: any = {}
-  try { p = JSON.parse(init?.body ?? '{}') } catch {}
+  if (typeof (init?.body ?? '') === 'string') try { p = JSON.parse(init?.body ?? '{}') } catch {}
+  else { // a file goes up as a form
+    let form = ''
+    for await (const c of init.body) form += Buffer.from(c).toString('utf8')
+    for (const m of form.matchAll(/name="(\\w+)"\\r\\n\\r\\n([^]*?)\\r\\n--/g)) p[m[1]] = m[2]
+  }
   if (method !== 'getUpdates') appendFileSync(${JSON.stringify(callsLog)}, JSON.stringify({ at: Date.now(), url: u, method, ...p }) + '\\n')
   const no = (error_code: number, description: string) => new Response(JSON.stringify({ ok: false, error_code, description }), { status: error_code })
   if (!u.includes('/bot1:test/')) return no(404, 'Not Found')
@@ -84,7 +89,7 @@ const fake = async (url: any, init?: any) => {
   } else if (method === 'getChat') result = { id: Number(p.chat_id), type: 'private', first_name: 'Maya' }
   else if (method === 'sendChatAction' || method.startsWith('send')) {
     if (!existsSync(${JSON.stringify(allowed)})) return no(400, 'Bad Request: chat not found')
-    if (method !== 'sendChatAction') result = { message_id: next++, date: 1, chat: { id: Number(p.chat_id), type: 'private' }, text: p.text }
+    if (method !== 'sendChatAction') result = { message_id: next++, date: 1, chat: { id: Number(p.chat_id), type: 'private' }, ...(p.caption ? { caption: p.caption, photo: [{ file_id: 'pic', file_unique_id: 'pic' }] } : { text: p.text }) }
   }
   return new Response(JSON.stringify({ ok: true, result }), { headers: { 'content-type': 'application/json' } })
 }
@@ -210,17 +215,16 @@ describe('a new install without a token', () => {
     s.allow()
     s.giveToken()
     const t0 = Date.now()
-    await until(() => s.sent().length === 1, 8000)
+    await until(() => s.calls().some(c => c.method === 'sendPhoto'), 8000)
     expect(Date.now() - t0).toBeLessThan(1000)
-    await until(() => s.calls().some(c => c.method === 'editMessageMedia'))
-    expect(s.calls().map(c => c.method).filter(m => !['getMe', 'deleteWebhook', 'getChat'].includes(m))).toEqual(['sendChatAction', 'sendMessage', 'setMyCommands', 'deleteMyCommands', 'editMessageMedia'])
+    expect(s.calls().map(c => c.method).filter(m => !['getMe', 'deleteWebhook', 'getChat', 'getFile'].includes(m))).toEqual(['sendChatAction', 'setMyCommands', 'deleteMyCommands', 'sendPhoto'])
     for (let i = 0; i < 3; i++) s.say({ text: '/start' })
     s.press('ft:S1:tg', 900) // taken only once polling is up, after both slow calls
-    await until(() => s.sent().length === 3, 12000)
-    expect(s.sent().map(c => c.text)).toEqual(['Hi. Name?', 'Nice, Maya!', 'Where?'])
+    await until(() => s.sent().length === 2, 12000)
+    expect(s.sent().map(c => c.text)).toEqual(['Nice, Maya!', 'Where?'])
     const dir = join(s.data, 'state', 'tg-archive', OWNER)
     const kept = readdirSync(dir).filter(n => n.endsWith('.out.jsonl')).map(n => readFileSync(join(dir, n), 'utf8')).join('').trim().split('\n').map(l => JSON.parse(l))
-    expect(kept.filter(l => l.msg_id === 900)).toEqual([expect.objectContaining({ chat_id: OWNER, direction: 'out', via: 'bot', kind: 'text', text: 'Hi. Name?' })])
+    expect(kept.filter(l => l.msg_id === 900)).toEqual([expect.objectContaining({ chat_id: OWNER, direction: 'out', via: 'bot', kind: 'photo', text: 'Hi. Name?' })])
   }, 30000)
 
   test('his own task: one wake, his message with the hand-over on it', async () => {

@@ -7,7 +7,7 @@ import { afterEach, describe, expect, test } from 'bun:test'
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'fs'
 import { join } from 'path'
 import { DATA_NAME, isNew, logPathOf, nameFrom, personName, statePathOf, waitForToken } from './first-talk'
-import { OWNER, fakeInstall, fakeTelegram, refusal, runTalk, until, type Made } from './first-talk.fake'
+import { OWNER, answerUntil, fakeInstall, fakeTelegram, refusal, runTalk, until, type Made } from './first-talk.fake'
 
 const t = (s: string) => ({ en: s, ru: `ру ${s}`, id: `id ${s}` })
 const DATA = {
@@ -141,7 +141,7 @@ describe('who gets it (AC6)', () => {
 })
 
 describe('the greeting (AC2, AC3)', () => {
-  test('comes by itself when Telegram first allows it, one row of buttons, the picture joins it', async () => {
+  test('comes by itself when Telegram first allows it, one row of buttons, in one message with its picture', async () => {
     const w = setup()
     w.tg.allowed = false
     w.talk.begin()
@@ -151,8 +151,6 @@ describe('the greeting (AC2, AC3)', () => {
     const t0 = Date.now()
     await until(() => w.tg.seen.length > 0)
     expect(Date.now() - t0).toBeLessThan(500)
-    expect(labels(w.tg.seen[0])).toEqual([['Maya', 'Another', 'Skip']])
-    await until(() => w.tg.seen[0].picture != null)
     expect(w.tg.seen).toHaveLength(1)
     expect(w.tg.seen[0]).toMatchObject({ text: 'Hi. Name?', picture: 'p.png' })
     expect(labels(w.tg.seen[0])).toEqual([['Maya', 'Another', 'Skip']])
@@ -184,13 +182,14 @@ describe('the greeting (AC2, AC3)', () => {
     const refused = setup()
     refused.tg.failPhotos = [refusal(400, 'Bad Request: PHOTO_INVALID_DIMENSIONS')]
     const hanging = setup({ over: { pictureLimitMs: 150 } })
-    hanging.tg.slow.editMessageMedia = Infinity
+    hanging.tg.slow.sendPhoto = Infinity
     for (const w of [refused, hanging]) {
       w.talk.begin()
-      await until(() => w.tg.calls.includes('editMessageMedia'))
+      await until(() => w.tg.seen.length > 0)
+      expect(labels(w.tg.seen[0])).toEqual([['Maya', 'Another', 'Skip']])
       await w.press('tg')
       expect(w.last().text).toContain('Where?') // the talk went on
-      await until(() => events(w).includes('picture'))
+      expect(texts(w.tg).filter(x => x === 'Hi. Name?')).toHaveLength(1)
     }
     for (const w of [missing, refused, hanging]) expect(w.tg.seen[0].picture).toBeUndefined()
     for (const w of [refused, hanging]) {
@@ -249,25 +248,26 @@ describe('a fast greeting with his face', () => {
     const t0 = Date.now()
     await until(() => w.tg.seen.length > 0)
     expect(Date.now() - t0).toBeLessThan(1500)
-    await until(() => events(w).includes('picture'))
-    expect(events(w)).toEqual(['probe-start', 'allowed', 'sent', 'avatar-nudge', 'picture'])
+    await until(() => events(w).includes('sent'))
+    expect(events(w)).toEqual(['probe-start', 'allowed', 'avatar-nudge', 'picture', 'sent'])
   })
 
-  test.each(['en', 'ru', 'id'])('AC-P4, AC-P6 (%s): text first; commands set and deleted once; then one edit, same words and buttons', async lang => {
+  test.each(['en', 'ru', 'id'])('AC-P6, owner tg 66271 (%s): the commands set and deleted, then ONE message with picture, words and buttons; never edited after', async lang => {
     const w = setup({ lang, data: { ...DATA, screens: { ...DATA.screens, S1: { ...DATA.screens.S1, picture: { en: 'assets/p.png', ru: 'assets/p.png', id: 'assets/p.png' } } } } })
-    w.tg.slow.editMessageMedia = 100
+    w.tg.slow.sendPhoto = 100
     w.talk.begin()
+    await until(() => w.tg.calls.includes('sendPhoto'))
+    expect(w.tg.seen).toEqual([]) // no text ahead of its picture
     await until(() => w.tg.seen.length > 0)
-    const before = structuredClone(w.tg.seen[0])
-    expect(before.picture).toBeUndefined()
-    await until(() => w.tg.seen[0].picture != null)
-    expect(w.tg.seen).toEqual([{ ...before, picture: 'p.png' }])
-    expect(w.tg.calls.filter(c => /Commands|Media/.test(c))).toEqual(['setMyCommands', 'deleteMyCommands', 'editMessageMedia'])
+    const first = structuredClone(w.tg.seen[0])
+    expect(first).toMatchObject({ text: DATA.screens.S1.messages[0][lang as 'en'], picture: 'p.png', rows: expect.any(Array) })
+    await new Promise(r => setTimeout(r, 60))
+    expect(w.tg.seen).toEqual([first])
+    expect(w.tg.calls.filter(c => /Commands|Photo/.test(c))).toEqual(['setMyCommands', 'deleteMyCommands', 'sendPhoto'])
     expect(w.tg.commands).toBeUndefined()
-    await until(() => events(w).includes('picture'))
     expect(logLines(w).filter(l => /event=(avatar-nudge|picture) ms=\d+ err=-$/.test(l))).toHaveLength(2)
   })
-  test.each(['set', 'delete'] as const)('AC-P6: %s of the command refused → one line, the picture and the talk go on', async which => {
+  test.each(['set', 'delete'] as const)('AC-P6: %s of the command refused → one line, the greeting and the talk go on', async which => {
     const w = setup()
     w.tg.failCommands[which] = refusal(400, 'Bad Request')
     w.talk.begin()
@@ -278,24 +278,26 @@ describe('a fast greeting with his face', () => {
     expect(w.last().text).toContain('Where?')
   })
 
-  test.each([
-    ['the name button', (w: any) => w.press('tg'), 'Nice, Maya!', [['✅ Maya', 'Another', 'Skip']]],
-    ['«another name»', async (w: any) => { await w.press('other'); await w.say('Bob') }, 'Nice, Bob!', [['Maya', '✅ Another', 'Skip']]],
-    ['«skip»', (w: any) => w.press('skip'), 'Nice!', [['Maya', 'Another', '✅ Skip']]],
-    ['a typed name', (w: any) => w.say('Bob'), 'Nice, Bob!', [['Maya', 'Another', 'Skip']]],
-  ])('AC-P5: %s while the picture is on its way → answered at once, in the end the picture and the mark', async (_n, act, hello, buttons) => {
-    const w = setup()
-    w.tg.slow.editMessageMedia = 300
-    w.talk.begin()
-    await until(() => w.tg.calls.includes('editMessageMedia'))
-    await act(w)
-    expect(texts(w.tg).filter(x => x !== 'Write it')[1]).toBe(hello)
-    expect(w.last().text).toContain('Where?')
-    expect(w.tg.seen[0].picture).toBeUndefined() // the answer did not wait
-    await until(() => w.tg.seen[0].picture != null)
-    await new Promise(r => setTimeout(r, 20))
-    expect(labels(w.tg.seen[0])).toEqual(buttons)
-    expect(w.tg.seen[0].text).toBe('Hi. Name?')
+  test('the name he gave stands in the state with its time, typed or spoken; the Telegram name or none → no such line; a restart greets by it', async () => {
+    const t0 = Date.now()
+    for (const [kind, over] of [['text', {}], ['voice', { kind: 'voice', transcribed: true }]] as const) {
+      const w = await greeted()
+      await w.press('other')
+      await w.say('меня зовут Артём', over)
+      expect(w.state().name).toEqual({ text: 'Артём', at: expect.any(String) })
+      expect(Date.parse(w.state().name!.at)).toBeGreaterThanOrEqual(t0)
+      const tg = fakeTelegram()
+      const again = runTalk(w.at, tg)
+      again.talk.begin()
+      await new Promise(r => setTimeout(r, 30))
+      await answerUntil(again, { S4: ['say:Skip'], S5: ['next'] }, 'S6')
+      expect([kind, tg.seen.at(-1)!.text]).toEqual([kind, 'Артём, pick.'])
+    }
+    for (const key of ['tg', 'skip']) {
+      const w = await greeted()
+      await w.press(key)
+      expect(w.state().name).toBeUndefined()
+    }
   })
   test('AC-P7: a restart in the middle makes none of the new calls', async () => {
     const w = await greeted()
@@ -305,7 +307,7 @@ describe('a fast greeting with his face', () => {
     const again = runTalk(w.at, tg)
     again.talk.begin()
     await again.say('Skip')
-    expect(tg.calls.filter(c => /Commands|Media/.test(c))).toEqual([])
+    expect(tg.calls.filter(c => /Commands|Photo/.test(c))).toEqual([])
   })
 })
 
@@ -528,13 +530,15 @@ describe('strangers (AC7)', () => {
 })
 
 describe('what is kept', () => {
-  test('state and log hold no text, name or place', async () => {
+  test('the state holds the name he gave and nothing else of his words, the log nothing at all', async () => {
     const w = await greeted()
     await w.say('Аня')
     await w.say('Jl. Raya Ubud 5')
-    const kept = readFileSync(statePathOf(w.at.home), 'utf8') + readFileSync(logPathOf(w.at.home), 'utf8')
-    for (const s of ['Аня', 'Ubud', 'Maya']) expect(kept).not.toContain(s)
-    expect(kept).toMatch(/step=S1 event=sent ms=\d+ err=-/)
+    const { name, ...rest } = w.state()
+    expect(name?.text).toBe('Аня')
+    const log = readFileSync(logPathOf(w.at.home), 'utf8')
+    for (const s of ['Аня', 'Ubud', 'Maya']) expect(JSON.stringify(rest) + log).not.toContain(s)
+    expect(log).toMatch(/step=S1 event=sent ms=\d+ err=-/)
   })
 })
 

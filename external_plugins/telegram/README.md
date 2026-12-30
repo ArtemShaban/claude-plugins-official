@@ -166,10 +166,11 @@ for an answer the script understands; it gets one hand-over at the end.
   for the token this starts at once, beside `getMe` and polling: Telegram answers the first calls of a new token only
   after seconds. The name on the first button is the line `- **Person:** …` of sam-data `laws.md`; no line or a
   placeholder → `getChat`.
-- **His face:** the greeting goes out as text with buttons, then the picture is put into the same message
-  (`editMessageMedia`), beside the talk; it fails → the text stays. A `picture` ending in `.mp4` (a short clip, no sound)
-  goes as an animation and moves in place, any other as a photo. Before the picture one bot command is set and deleted
-  (`setMyCommands`, `deleteMyCommands`): the change makes a phone with the chat open reload the bot and redraw its avatar.
+- **His face:** a screen with a `picture` goes out as ONE message: the picture with the words as its caption and the buttons, so
+  nothing on the screen moves afterwards. Telegram refuses it or does not take it within 10 s → the same words and buttons
+  as a text. A `picture` ending in `.mp4` (a short clip, no sound) goes as an animation, any other as a photo. Right before
+  the greeting one bot command is set and deleted (`setMyCommands`, `deleteMyCommands`): the change makes a phone with the
+  chat open reload the bot at the next message and redraw its avatar.
 - **The second script,** `first-talk-v6.json` beside the first (`version: 2`): played to a new owner whose id its `only_for`
   names, or to every new one when it has no such line; broken or missing → the first script. A begun talk keeps its own file
   (`script` in the state). What it may hold beyond the first: `**bold**`; `typed: "any"` (his words are the answer, whatever
@@ -194,10 +195,10 @@ for an answer the script understands; it gets one hand-over at the end.
   long text) — after the agent's `reply` the open question is asked once more; `first_talk="done"` — the hand-over: an event
   (`event="first_talk"`), or, when he named his own task, the attributes `first_talk_answers` and `first_talk_state` on
   that very message.
-- **State:** sam-data `state/onboarding/first-talk.json` (step, keys, message ids, the time a story waits for; no texts). To play it again on a test
+- **State:** sam-data `state/onboarding/first-talk.json` (step, keys, message ids, the time a story waits for; `name` {text, at} = the name he gave in his own words, for the greeting of Sam App; no other text). To play it again on a test
   install: write `{"version":1,"step":"S1"}` there, remove `first-talk.stop` if it is there and reconnect the plugin. To switch it off everywhere: remove the data file.
-- **Log:** `~/.local/state/sam/first-talk.log` — time, step, event, ms, error class. The greeting: `probe-start`, `allowed`, `sent`,
-  `avatar-nudge`, `picture`. The second script: `script:first-talk-v6.json` at the start, `story`, `story-answered`,
+- **Log:** `~/.local/state/sam/first-talk.log` — time, step, event, ms, error class. The greeting: `probe-start`, `allowed`,
+  `avatar-nudge`, `picture`, `sent`. `picture` = the upload of one screen's picture; `err` other than `-` → that screen went as a text. The second script: `script:first-talk-v6.json` at the start, `story`, `story-answered`,
   `story-late`, `closed-by-session`, `v6-broken`.
 - **See all screens in seconds, no bot:** `bun first-talk.replay.ts <core>/.claude/skills/user-onboarding [en|ru|id] [--json] [--v6]`
   (`--v6` — the seven walks of the second script).

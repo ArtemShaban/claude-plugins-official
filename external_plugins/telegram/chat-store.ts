@@ -238,6 +238,7 @@ export function unconfirmedErrorClass(err: unknown): string {
 const SEND_FIELD: Record<string, string> = {
   sendPhoto: 'photo', sendDocument: 'document', sendVoice: 'voice', sendAudio: 'audio',
   sendVideo: 'video', sendVideoNote: 'video_note', sendSticker: 'sticker',
+  sendAnimation: 'document', // an animation comes back with `document` beside it
 }
 
 /** The unconfirmed line of a failed send; undefined when the payload names no chat. */

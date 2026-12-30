@@ -13,8 +13,9 @@
  * Everybody else: `active()` is false from the first line and nothing here runs.
  * Only the install owner, only in his private chat: anyone else's press, text or location changes nothing.
  *
- * State: sam-data state/onboarding/first-talk.json — step, chosen keys, message ids; never his texts (they are in the
- * chat archive under those ids). A restart goes on from it, a story still waiting for the session's answer included.
+ * State: sam-data state/onboarding/first-talk.json — step, chosen keys, message ids, the name he gave (Sam App greets him
+ * by it before the session has written it into laws.md); no other text of his (they are in the chat archive under those
+ * ids). A restart goes on from it, a story still waiting for the session's answer included.
  * Test reset: write {"version":1,"step":"S1"} there and remove first-talk.stop, if it is there.
  * Only the plugin writes that file. The session ends the questions by putting an empty first-talk.stop beside it: the
  * plugin closes the state, removes the mark and sends nothing more.
@@ -163,6 +164,8 @@ export type TalkState = {
   naming?: boolean // he pressed «another name»: his next words are the name, «Test» and «Go» too (nameAfterPress)
   answers: Record<string, TalkAnswer>
   messages: Record<string, number[]>
+  /** The name he gave in his own words, and when. Core's Sam App reads it (services/status-miniapp/app_api.py). */
+  name?: { text: string; at: string }
   /** He is telling his story, the next question waits for the session's answer. Kept for a restart; never his words. */
   story?: TalkStory
   done_at?: string
@@ -399,7 +402,7 @@ export function createFirstTalk(d: FirstTalkDeps) {
   let repeatTimer: ReturnType<typeof setTimeout> | undefined
   let retryTimer: ReturnType<typeof setTimeout> | undefined
   let wakeProbe: (() => void) | undefined
-  const pressedOn = new Map<number, string>() // message id → the button marked on it, this process only (joinPicture)
+  let nudged = false // nudgeAvatar runs once per process
   let ack: string | undefined // the first line of the next question, this process only
   let asked = 0 // his message the open question waits behind: an answer to an earlier one repeats nothing (second script)
   let coming = 0 // his newest message, while the channel is still fetching it
@@ -568,8 +571,24 @@ export function createFirstTalk(d: FirstTalkDeps) {
     return { body: bar + t.body, ...(entities.length ? { entities } : {}) }
   }
 
-  async function sendOne(owner: string, s: TalkScreen, { body, entities }: Body, withButtons: boolean): Promise<number> {
+  /** One message. With a `picture` the words are its caption, so nothing on the screen moves afterwards (owner tg 66271). The
+   * picture not taken, or not up in time → the same words and buttons as a text: a talk that goes on matters more than the
+   * rare second copy, when Telegram had taken the picture and only its answer was lost. */
+  async function sendOne(owner: string, s: TalkScreen, { body, entities }: Body, withButtons: boolean, picture?: string): Promise<number> {
     const markup = !withButtons ? {} : { reply_markup: s.keyboard ? underTheField(s) : inline(state.step) }
+    if (picture) {
+      const t0 = now()
+      const o = { caption: body, ...markup, ...(entities ? { caption_entities: entities } : {}) }
+      const limit = AbortSignal.timeout(d.pictureLimitMs ?? 10_000) as never
+      try {
+        const file = new InputFile(picture)
+        const m = await (picture.endsWith('.mp4') ? d.api.sendAnimation(owner, file, o, limit) : d.api.sendPhoto(owner, file, o, limit))
+        line(state.step, 'picture', now() - t0)
+        return m.message_id
+      } catch (err) {
+        line(state.step, 'picture', now() - t0, err)
+      }
+    }
     const m = await send(() => d.api.sendMessage(owner, body, { ...markup, ...(entities ? { entities } : {}) }))
     return m.message_id
   }
@@ -583,36 +602,17 @@ export function createFirstTalk(d: FirstTalkDeps) {
   }
 
   /** The bot's commands belong to its info, whose version grows with each change: the phone reloads the bot at the next
-   * message or edit and only then redraws the avatar in an open chat. One command set and deleted, nothing stays. */
+   * message and only then redraws the avatar in an open chat. So it goes right before the greeting, which waits for it
+   * 2 × 2 s at most. One command set and deleted, nothing stays. */
   async function nudgeAvatar(step: string): Promise<void> {
+    if (nudged) return
+    nudged = true
     const t0 = now()
     let failed: unknown
-    const limit = () => AbortSignal.timeout(5000) as never
+    const limit = () => AbortSignal.timeout(2000) as never
     await d.api.setMyCommands([{ command: 'start', description: 'Sam' }], {}, limit()).catch(err => { failed = err })
     await d.api.deleteMyCommands({}, limit()).catch(err => { failed ??= err }) // after a failed set too: it may have landed
     line(step, 'avatar-nudge', now() - t0, failed)
-  }
-
-  /** The picture goes into a message already sent as text: same words, same buttons. Beside the talk, never awaited by it;
-   * a failure leaves the text. */
-  async function joinPicture(owner: string, step: string, id: number, picture: string, { body, entities }: Body, withButtons: boolean): Promise<void> {
-    const t0 = now()
-    const buttons = () => inline(step, pressedOn.get(id))
-    const carried = withButtons ? buttons() : undefined
-    let failed: unknown
-    try {
-      await d.api.editMessageMedia(
-        owner, id,
-        { type: picture.endsWith('.mp4') ? 'animation' : 'photo', media: new InputFile(picture), caption: body, ...(entities ? { caption_entities: entities } : {}) },
-        carried ? { reply_markup: carried } : {},
-        AbortSignal.timeout(d.pictureLimitMs ?? 30_000) as never,
-      )
-    } catch (err) {
-      failed = err
-    }
-    line(step, 'picture', now() - t0, failed)
-    // Pressed or ticked while the picture was on its way: it carried the buttons without that mark.
-    if (carried && JSON.stringify(buttons()) !== JSON.stringify(carried)) await mark(id, step, pressedOn.get(id))
   }
 
   // ── moving ──
@@ -686,7 +686,9 @@ export function createFirstTalk(d: FirstTalkDeps) {
           const late = story && (!story.heard || coming) ? story : undefined
           const first = story ? late && data.screens[late.step].late?.[lang()] : ack
           const text = bodyOf(s, s.messages[state.part][lang()], s.rows ? first : undefined)
-          const id = await sendOne(owner, s, text, last && s.rows != null)
+          const opens = state.part === 0
+          if (opens && !greeted()) await nudgeAvatar(state.step)
+          const id = await sendOne(owner, s, text, last && s.rows != null, opens ? pictureOf(s) : undefined)
           if (!on) return // the session ended the questions while it was on its way
           if (late) line(late.step, 'story-late')
           ack = undefined
@@ -697,14 +699,6 @@ export function createFirstTalk(d: FirstTalkDeps) {
           if (last && s.rows) state.open = true
           line(state.step, 'sent', now() - t0)
           save()
-          if (state.part === 1) {
-            const step = state.step
-            const picture = pictureOf(s)
-            void (async () => {
-              if (step === data.order[0]) await nudgeAvatar(step)
-              if (picture) await joinPicture(owner, step, id, picture, text, last && s.rows != null && !s.keyboard)
-            })().catch(err => line(step, 'picture', undefined, err))
-          }
         }
         if (state.open) return
         next()
@@ -857,7 +851,6 @@ export function createFirstTalk(d: FirstTalkDeps) {
 
   function mark(messageId: number | undefined, step: string, pressed?: string): Promise<unknown> {
     if (messageId == null) return Promise.resolve()
-    if (pressed) pressedOn.set(messageId, pressed)
     return d.api.editMessageReplyMarkup(d.ownerId()!, messageId, { reply_markup: inline(step, pressed) })
       .catch(err => {
         if (!(err instanceof GrammyError && /message is not modified/i.test(err.description))) line(step, 'mark-failed', undefined, err)
@@ -1066,6 +1059,7 @@ export function createFirstTalk(d: FirstTalkDeps) {
       }
       if (!named) return toAgent()
       name = named
+      state.name = { text: named, at: new Date(now()).toISOString() }
       return own(m.msgId, named)
     }
     if (s.typed === 'place' && answer) return own(m.msgId, body)
@@ -1107,7 +1101,7 @@ export function createFirstTalk(d: FirstTalkDeps) {
         if (state.answers[data.order[0]]?.key === 'tg' || state.step === data.order[0]) await learnName(d.ownerId()!)
         await inOrder(async () => {
           const a = state.answers[data.order[0]]
-          name = a?.key === 'tg' ? telegramName : a?.msg != null ? nameAfterPress(wordsOf(a.msg) ?? '', data.words) ?? undefined : undefined
+          name = a?.key === 'tg' ? telegramName : state.name ? state.name.text : a?.msg != null ? nameAfterPress(wordsOf(a.msg) ?? '', data.words) ?? undefined : undefined
           await run()
         })
       })().catch(err => line(state.step, 'begin-failed', undefined, err))

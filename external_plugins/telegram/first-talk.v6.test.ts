@@ -165,7 +165,7 @@ describe('a picture that moves', () => {
   /** The talk up to «home»: a bar, the line about the last answer, a bold question, buttons. */
   const upTo = async (ext: string, lang: Lang) => {
     const w = await at(pictures(ext), 'home', { lang })
-    await until(() => shown(w).every(m => m.picture != null))
+    expect(shown(w).every(m => m.picture != null)).toBe(true)
     return w
   }
   test.each(['en', 'ru', 'id'] as const)('%s: an .mp4 goes out as an animation, a .jpg as a photo, each with the same words, bold and buttons', async lang => {
@@ -180,7 +180,7 @@ describe('a picture that moves', () => {
     const w = setup(pictures('mp4'))
     w.tg.failPhotos = [refusal(400, 'Bad Request: wrong file type')]
     w.talk.begin()
-    await until(() => events(w).includes('S1 picture'))
+    await until(() => events(w).includes('S1 sent'))
     expect(w.tg.media).toEqual([{ type: 'animation', file: 'p.mp4' }])
     expect(w.tg.seen[0].picture).toBeUndefined()
     expect(w.tg.seen[0].text).toBe('Hi. Name?')
@@ -338,7 +338,7 @@ describe.each(FILES)('%s', (_file, data) => {
     }
     test('during the closing words on S6t', async () => {
       const w = await at(data, 'S6t', {}, { S4b: ['week'] })
-      w.tg.slow.sendMessage = 60
+      w.tg.slow.sendMessage = w.tg.slow.sendPhoto = w.tg.slow.sendAnimation = 60
       const n = w.tg.seen.length
       const p = w.press('ticket')
       await wait(20)
@@ -349,7 +349,7 @@ describe.each(FILES)('%s', (_file, data) => {
     })
     test('between two tries of a send', async () => {
       const w = await at(data, 'home', { over: { retryBaseMs: 80 } })
-      w.tg.failSends = [new Error('network down')]
+      w.tg.failSends = [new Error('network down'), new Error('network down')] // the picture, then the text in its place
       const n = w.tg.seen.length
       const p = w.press('no')
       await wait(30)
@@ -359,7 +359,7 @@ describe.each(FILES)('%s', (_file, data) => {
     })
     test('while a question is on its way; the session answers before it lands', async () => {
       const w = await at(data, 'home')
-      w.tg.slow.sendMessage = 60
+      w.tg.slow.sendMessage = w.tg.slow.sendPhoto = w.tg.slow.sendAnimation = 60
       const n = w.tg.seen.length
       const p = w.press('no')
       await wait(20)
@@ -817,18 +817,19 @@ describe.each(FILES)('%s', (_file, data) => {
   })
 
   describe('ticks and the end by the session (A1b)', () => {
-    test('a tick while the picture is on its way stays on the screen and in the state', async () => {
+    test('a question with a picture is slow to go up → nothing is shown before it, then its ticks work', async () => {
       const w = await at(data, 'S2-data')
-      await until(() => w.last().picture != null)
-      w.tg.slow.editMessageMedia = 120
-      await w.press('next')
+      const [call] = w.tg.calls.filter(c => /sendPhoto|sendAnimation/.test(c)).slice(-1)
+      const n = w.tg.seen.length
+      w.tg.slow[call] = 120
+      const pressed = w.press('next')
+      await wait(40)
+      expect(w.tg.seen).toHaveLength(n)
+      await pressed
       const s5 = w.last()
+      expect(s5.picture).toBeDefined()
       await w.press('work', { step: 'S5' })
-      const ticks = () => s5.rows!.flat().filter(b => b.text.startsWith('✓')).map(b => b.data)
-      expect(ticks()).toEqual(['ft:S5:work'])
-      await until(() => s5.picture != null)
-      await wait(20)
-      expect(ticks()).toEqual(['ft:S5:work'])
+      expect(s5.rows!.flat().filter(b => b.text.startsWith('✓')).map(b => b.data)).toEqual(['ft:S5:work'])
       expect(w.state().answers.S5).toEqual({ keys: ['work'] })
     })
     test('the session ends the questions while «home» is open → his words, presses and its answer bring nothing of ours', async () => {
